@@ -9,10 +9,16 @@
 #ifndef NFS_STREAM_H
 #define NFS_STREAM_H
 
-/* Ask MyScreen for the stream and wait (at most 50 s) for the TV to connect,
- * so the game's window opens on the display Sunshine captures. Does nothing
- * unless streaming was asked for. Call once, before the game starts. */
-void nfs_stream_begin(int requested);
+/* Ask MyScreen for the stream. wait: block (at most 50 s) for the TV to
+ * connect, so the game's window opens on the display Sunshine captures (no
+ * start screen); else return at once (the start screen shows meanwhile and
+ * waits only if PLAY comes first: nfs_stream_starting). Does nothing unless
+ * streaming was asked for. Call once, before the game starts. */
+void nfs_stream_begin(int requested, int wait);
+
+/* The stream was asked for and MyScreen has not answered yet (TV not connected,
+ * not given up). */
+int nfs_stream_starting(void);
 
 /* Streaming wanted (the launcher asked for it), whether or not the TV is on. */
 int nfs_stream_wanted(void);

@@ -260,7 +260,10 @@ int main(int argc, char **argv) {
     { extern void nfs_pad_start(void); nfs_pad_start(); }   /* controllers through SDL3 (sdl_pad.c) */
     { extern void nfs_audio_focus_init(void); nfs_audio_focus_init(); }   /* sound in the background (audio_focus.c) */
     { extern void guide_block_begin(void); guide_block_begin(); }   /* the Xbox button kept for the game (guide_block.c) */
-    nfs_stream_begin(tv);
+    {   /* (with the start screen the TV is waited for there, not here: the screen shows at once) */
+        extern int nfs_start_screen_shows(int skip);
+        nfs_stream_begin(tv, !nfs_start_screen_shows(play));
+    }
     if (nfs_stream_wanted()) { extern int g_nfs_windowed; g_nfs_windowed = 1; }
     { extern void nfs_start_screen(int skip); nfs_start_screen(play); }   /* PLAY / SETTINGS / QUIT (src/ui/menu.cpp) */
     { extern void nfs_test_start_behind(void); nfs_test_start_behind(); }   /* (test: NFSU2_TEST_START_BEHIND=1) */

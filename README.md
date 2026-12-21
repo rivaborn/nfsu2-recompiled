@@ -233,8 +233,12 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
   Xbox / PS / Home button, Back + Start together, or F1 opens it; B / Esc closes it. The game waits underneath (its
   frame frozen, its sound muted). Tabs: Controls, Video, Advanced, Quit. The settings are in `build\settings.ini`;
   an environment variable below overrides one for a run (the menu shows that row greyed, naming the variable).
-- **Start screen** before the game: PLAY / SETTINGS / QUIT, on the display the game will use (the TV's when
-  streaming). The first PLAY explains how to open the menu.
+- **Start screen** before the game: PLAY / SETTINGS / QUIT, on the main display. The first PLAY explains how to
+  open the menu. When streaming it shows at once, with "Connecting to the TV..." meanwhile, instead of a blank wait
+  of up to 50 s; when the TV connects (MyScreen makes its virtual display the main one, another size) it follows
+  the display and resets its Direct3D device. PLAY before the TV has connected waits for it; B or Esc plays on this
+  screen at once (the game moves to the TV when it connects). Without the start screen (`--play`) the game waits
+  for the TV before it opens, as before.
 - **Frame rate** in the top right corner, with the HDR state: always a green "HDR Off" (the game draws SDR).
 - **Xbox button only for the game**: while the game runs, Windows' Game Bar doesn't take the Xbox / PS / Home button
   (its setting is put back when the game ends, or at the next start after a crash; `src/runtime/guide_block.c`).

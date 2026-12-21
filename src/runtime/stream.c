@@ -334,7 +334,14 @@ void nfs_stream_end(void) {
     nfs_log_flush();
 }
 
-void nfs_stream_begin(int requested) {
+int nfs_stream_starting(void) {
+    lock();
+    int s = want && state == ST_STARTING;
+    unlock();
+    return s;
+}
+
+void nfs_stream_begin(int requested, int wait) {
     static int done;
     if (done) return;
     done = 1;
@@ -342,7 +349,9 @@ void nfs_stream_begin(int requested) {
     int on = requested || (e && atoi(e) != 0);
     if (!on) return;
     atexit(nfs_stream_end);
-    NFS_LOG(STREAM, "streaming to the TV: waiting for it to connect before the game starts (at most 50 s)%s",
+    NFS_LOG(STREAM, "streaming to the TV: %s%s",
+            wait ? "waiting for it to connect before the game starts (at most 50 s)"
+                 : "the start screen shows meanwhile and follows the display when the TV connects",
             blank_wanted() ? "; this PC's screens are blanked while it is on the TV" : "");
     nfs_log_flush();
     lock();
@@ -350,6 +359,10 @@ void nfs_stream_begin(int requested) {
     state = ST_STARTING;
     start_req = 1;
     kick();
+    if (!wait) {   /* (the start screen waits instead, nfs_stream_starting, and only if PLAY comes first) */
+        unlock();
+        return;
+    }
     wait_while_starting(50000);
     int ok = state == ST_ACTIVE;
     unlock();

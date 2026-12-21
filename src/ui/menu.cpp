@@ -47,6 +47,7 @@ void nfs_pad_hold_until_release(void);
 void nfs_pad_set_menu_open(int open);
 int nfs_stream_wanted(void);
 int nfs_stream_active(void);
+int nfs_stream_starting(void);
 void nfs_stream_end(void);
 void nfs_stream_main_display(int *x, int *y, int *w, int *h);
 void nfs_dinput_menu(int open);   // dinput_trace.c: the mouse let go while open, keys dropped after
@@ -898,18 +899,32 @@ extern "C" void nfs_start_screen_handoff(void) {
     InterlockedExchange(&g_ss_handoff, 0);
 }
 
-// Before the game: returns when PLAY is chosen; QUIT ends the process. Shown unless switched off (see the top).
-extern "C" void nfs_start_screen(int skip) {
+// Whether the start screen will show (skip: --play).
+extern "C" int nfs_start_screen_shows(int skip) {
     const char *tap = getenv("NFSU2_TAP"), *bg = getenv("NFSU2_BACKGROUND");
-    if (skip || !nfs_setting(SET_START_SCREEN) || (tap && *tap) || (bg && *bg == '1')) return;
+    return !(skip || !nfs_setting(SET_START_SCREEN) || (tap && *tap) || (bg && *bg == '1'));
+}
+
+// Reset the start screen's device for a new size (the display changed: the TV connected and MyScreen made its
+// virtual display the main one, or the device was lost). False: not yet (lost still), try again next frame.
+static bool ss_reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS &pp, int w, int h) {
+    ImGui_ImplDX9_InvalidateDeviceObjects();
+    pp.BackBufferWidth = w, pp.BackBufferHeight = h;
+    HRESULT hr = dev->Reset(&pp);
+    if (FAILED(hr)) return false;
+    ImGui_ImplDX9_CreateDeviceObjects();
+    return true;
+}
+
+// Before the game: returns when PLAY is chosen; QUIT ends the process. Shown unless switched off (see the top).
+// While streaming it shows at once, on the main display, and follows that display when the TV connects (MyScreen
+// then makes its virtual display the main one: another size); PLAY before the TV has connected waits for it (B or
+// Esc: play on this screen).
+extern "C" void nfs_start_screen(int skip) {
+    if (!nfs_start_screen_shows(skip)) return;
     ui_context();
     int x, y, w, h;
-    if (nfs_stream_wanted()) nfs_stream_main_display(&x, &y, &w, &h);
-    else {
-        MONITORINFO mi = {sizeof mi};
-        GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
-        x = mi.rcMonitor.left, y = mi.rcMonitor.top, w = mi.rcMonitor.right - x, h = mi.rcMonitor.bottom - y;
-    }
+    nfs_stream_main_display(&x, &y, &w, &h);   // (the main display, streaming or not)
     WNDCLASSW wc = {};
     wc.lpfnWndProc = ss_wndproc;
     wc.hInstance = GetModuleHandleW(NULL);
@@ -941,9 +956,11 @@ extern "C" void nfs_start_screen(int skip) {
     SetForegroundWindow(hwnd);
     NFS_LOG(BOOT, "start screen: %dx%d at %d,%d", w, h, x, y);
     enum { MAIN, SETTINGS } page = MAIN;
-    bool play = false, refocus_settings = false, first = true;
+    bool play = false, refocus_settings = false, first = true, wait_tv = false, need_reset = false;
     const char *shot = getenv("NFSU2_START_SHOT");
     int frames = 0;
+    DWORD display_checked = 0;
+    bool test_resized = false;
     while (!play) {
         MSG m;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
@@ -952,10 +969,45 @@ extern "C" void nfs_start_screen(int skip) {
             DispatchMessageW(&m);
         }
         if (g_ss_quit) break;
+        // the main display changed (the TV connected: MyScreen's Stream layout, another size): follow it
+        if (!test_resized && GetTickCount() - display_checked > 250) {
+            display_checked = GetTickCount();
+            int nx, ny, nw, nh;
+            nfs_stream_main_display(&nx, &ny, &nw, &nh);
+            if (nw > 0 && nh > 0 && (nx != x || ny != y || nw != w || nh != h)) {
+                NFS_LOG(BOOT, "start screen: the main display is now %dx%d at %d,%d (was %dx%d): following it", nw, nh, nx,
+                        ny, w, h);
+                x = nx, y = ny, w = nw, h = nh;
+                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+                need_reset = true;
+            }
+        }
+        {   // (test: NFSU2_START_RESIZE=<frame>: as if the display became half its size then)
+            static int at = -1;
+            if (at < 0) { const char *e = getenv("NFSU2_START_RESIZE"); at = e && *e ? atoi(e) : 0; }
+            if (at && frames == at) {
+                w /= 2, h /= 2;
+                SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
+                need_reset = true;
+                test_resized = true;   // (no following the real display after this)
+                NFS_LOG(BOOT, "start screen: (test) the display is now %dx%d", w, h);
+            }
+        }
+        // a lost device (a display change loses it) is reset, or nothing would ever show again
+        HRESULT coop = dev->TestCooperativeLevel();
+        if (coop == D3DERR_DEVICENOTRESET) need_reset = true;
+        if (coop == D3DERR_DEVICELOST) { Sleep(50); continue; }
+        if (need_reset) {
+            if (!ss_reset(dev, pp, w, h)) { Sleep(50); continue; }
+            need_reset = false;
+            NFS_LOG(BOOT, "start screen: Direct3D device reset for %dx%d", w, h);
+        }
         ImGuiIO &io = ImGui::GetIO();
         begin_frame((float)w, (float)h);
+        uint32_t prev = g_pad_prev;
         uint32_t pb = feed_input(io);
         g_pad_prev = pb;
+        bool b_pressed = (pb & P_B) && !(prev & P_B);
         ImGui_ImplDX9_NewFrame();
         ImGui::NewFrame();
         ImVec2 ds((float)w, (float)h);
@@ -988,21 +1040,52 @@ extern "C" void nfs_start_screen(int skip) {
             text_fx(dl, g_menu_font, g_menu_font->FontSize * s, ImVec2(x0 + 6 * s, 150 * s + ts * 1.95f),
                     IM_COL32(190, 196, 220, 255), IM_COL32(190, 196, 220, 255), "Recompiled", 0);
             ImGui::SetCursorPos(ImVec2(x0, 560 * s));
-            if (first || refocus_settings) {
-                if (!refocus_settings) ImGui::SetKeyboardFocusHere();
-                first = false;
+            bool go = false;
+            if (wait_tv) {
+                // (PLAY came before the TV: the game starts once it connects, or here at once on B / Esc)
+                ImGui::PushFont(g_menu_font);
+                ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.45f, 1), "Waiting for the TV to connect...");
+                ImGui::PopFont();
+                ImGui::SetCursorPosX(x0);
+                ImGui::PushFont(g_font);
+                ImGui::TextColored(ImVec4(0.78f, 0.80f, 0.86f, 1), "B or Esc: play on this screen now (the game moves to the TV when it connects)");
+                ImGui::PopFont();
+                if (!nfs_stream_starting() || b_pressed || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                    NFS_LOG(BOOT, "start screen: %s", nfs_stream_active() ? "the TV connected: the game starts"
+                                                                          : "the game starts without the TV");
+                    play = true;
+                }
+            } else {
+                if (first || refocus_settings) {
+                    if (!refocus_settings) ImGui::SetKeyboardFocusHere();
+                    first = false;
+                }
+                if (menu_item("PLAY", s)) {
+                    if (!nfs_setting(SET_MENU_TIP_SEEN)) ImGui::OpenPopup("##menutip");
+                    else go = true;
+                }
+                if (menu_tip(s, ds)) go = true;
+                ImGui::SetCursorPosX(x0);
+                if (refocus_settings) ImGui::SetKeyboardFocusHere(), refocus_settings = false;
+                if (menu_item("SETTINGS", s)) { page = SETTINGS; g_focus_tab = 0, g_focus_frames = 0; }
+                ImGui::SetCursorPosX(x0);
+                if (menu_item("QUIT", s)) InterlockedExchange(&g_ss_quit, 1);
             }
-            if (menu_item("PLAY", s)) {
-                if (!nfs_setting(SET_MENU_TIP_SEEN)) ImGui::OpenPopup("##menutip");
-                else play = true;
+            if (go) {
+                if (nfs_stream_starting()) {
+                    wait_tv = true;
+                    NFS_LOG(BOOT, "start screen: PLAY before the TV connected: waiting for it (B / Esc: play here)");
+                } else {
+                    play = true;
+                }
             }
-            if (menu_tip(s, ds)) play = true;
-            ImGui::SetCursorPosX(x0);
-            if (refocus_settings) ImGui::SetKeyboardFocusHere(), refocus_settings = false;
-            if (menu_item("SETTINGS", s)) { page = SETTINGS; g_focus_tab = 0, g_focus_frames = 0; }
-            ImGui::SetCursorPosX(x0);
-            if (menu_item("QUIT", s)) InterlockedExchange(&g_ss_quit, 1);
             ImGui::PushFont(g_font);
+            if (nfs_stream_wanted()) {   // (where the stream is)
+                ImGui::SetCursorPos(ImVec2(x0, ds.y - 130 * s));
+                if (nfs_stream_active()) ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.50f, 1), "On the TV");
+                else if (nfs_stream_starting()) ImGui::TextColored(ImVec4(1.0f, 0.86f, 0.45f, 1), "Connecting to the TV...");
+                else ImGui::TextColored(ImVec4(0.90f, 0.55f, 0.45f, 1), "Not on the TV: connect from the TV, the game follows");
+            }
             ImGui::SetCursorPos(ImVec2(x0, ds.y - 90 * s));
             ImGui::TextColored(ImVec4(0.62f, 0.64f, 0.70f, 1), g_pad_count ? "%s" : "No controller: keyboard (arrows, Enter) or mouse",
                                g_pad_count ? g_pad_names[0] : "");
@@ -1021,7 +1104,7 @@ extern "C" void nfs_start_screen(int skip) {
             ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
             dev->EndScene();
         }
-        if (shot && ++frames == 30) save_backbuffer_bmp(dev, shot);
+        if (++frames == 30 && shot) save_backbuffer_bmp(dev, shot);
         if (dev->Present(NULL, NULL, NULL, NULL) == D3DERR_DEVICELOST) Sleep(50);
     }
     ImGui_ImplDX9_Shutdown();
