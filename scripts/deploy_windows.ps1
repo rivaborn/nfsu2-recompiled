@@ -1,12 +1,13 @@
-<#
+﻿<#
 .SYNOPSIS
-  Deploy the Windows build to a games folder: build\NFSU2-Recompiled.exe (+ .pdb), the launchers and an icon.
+  Deploy the Windows build to a games folder: build\NFSU2-Recompiled.exe (+ .pdb) and the launchers. The game
+  launcher's tile shows the cover the Launcher repository's tools/fetch_covers.py fetches (icons\NFSU2.png), so no
+  icon.png goes in the game folder (one there would win over it).
 
 .DESCRIPTION
   <Dest>\build\       NFSU2-Recompiled.exe, .pdb; save\save_0 (the game's profiles) and logs\ are made at the first run
   <Dest>\*.bat        launchers\*.bat: Play, Stream to TV, Stream to TV (blank this PC)
   <Dest>\game.path    the installed game's folder (the one holding SPEED2.EXE), read by the launchers
-  <Dest>\icon.png     ICONO\ICONO.png
 
   The installed game is never changed. Saves already in <Dest>\build\save are kept.
 
@@ -31,7 +32,6 @@ $build = Join-Path $Dest 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
 Copy-Item $exe, (Join-Path $repo 'build\NFSU2-Recompiled.pdb') $build -Force
 Copy-Item (Join-Path $repo 'launchers\*.bat') $Dest -Force
-Copy-Item (Join-Path $repo 'ICONO\ICONO.png') (Join-Path $Dest 'icon.png') -Force
 # game.path: one line, no trailing newline issues for "set /p"
 [IO.File]::WriteAllText((Join-Path $Dest 'game.path'), (Resolve-Path $GameRoot).Path)
 $commit = (git -C $repo rev-parse --short HEAD 2>$null)
