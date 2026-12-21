@@ -25,6 +25,7 @@
 #include "nfs_runtime.h"
 #include "nfs_widescreen.h"
 #include "nfs_stream.h"
+#include "settings.h"
 
 static const char *k_d3d9[17] = {
     "QueryInterface", "AddRef", "Release", "RegisterSoftwareDevice", "GetAdapterCount",
@@ -131,8 +132,10 @@ static void name_unknown(uint32_t fn) {
     native32_add_name(fn, b, off);
 }
 
+static void overlay_keep_hooked(uint32_t dev);
 static void post(uint32_t fn, const uint32_t *a, uint32_t ret) {
     name_unknown(fn);
+    if (g_dev_vt[0] && fn == g_dev_vt[42] /* EndScene */) overlay_keep_hooked(a[0]);
     if (nfs_dinput_post(fn, a, ret)) return;
     if (g_d3d_vt[0]) for (int k = 3; k < 17; k++)
         if (fn == g_d3d_vt[k] && (ret & 0x80000000u) && k != 16) {
@@ -219,35 +222,36 @@ static void post(uint32_t fn, const uint32_t *a, uint32_t ret) {
  * back buffer, centred on the desktop. The game itself is not told. */
 int g_nfs_windowed = 1;
 
-/* Keep the game running while its window is not active: NFSU2_BACKGROUND=1
- * (testing), and always while streaming to the TV, where the player may work
- * in another app on the PC monitor meanwhile (the game template's rule 12).
- * The game pauses on WM_ACTIVATEAPP(FALSE); a host-side subclass of its window
- * turns that into TRUE before the guest WndProc sees it. While streaming the
- * subclass also hides the pointer over the game's window (rule 10): Windows
- * asks the window under the pointer (WM_SETCURSOR), so it shows again
- * everywhere else. */
+/* A host-side subclass of the game's window, before the guest WndProc:
+ * - our menu first (src/ui/menu.cpp): F1 opens it, and while it is open every
+ *   message is the menu's (the frozen game sees none);
+ * - the game keeps running while its window is not active (the game template's
+ *   rule 12; the menu's Advanced > Keep running in the background, on by
+ *   default, NFSU2_BACKGROUND=0/1 for a run; always while streaming to the TV,
+ *   where the player works in another app on the PC monitor meanwhile). The
+ *   game pauses on WM_ACTIVATEAPP(FALSE): that is turned into TRUE;
+ * - no pointer over the game's picture (rule 10; Advanced > Hide the mouse
+ *   pointer, LARECOMP_HIDE_CURSOR=0 for a run): Windows asks the window under
+ *   the pointer (WM_SETCURSOR), so it shows again everywhere else, and while
+ *   the menu is open. */
 static WNDPROC g_game_wndproc;
-static int g_hide_pointer;
+static int keep_running(void) { return nfs_stream_wanted() || nfs_setting(SET_KEEP_RUNNING); }
 static LRESULT CALLBACK bg_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_ACTIVATEAPP && !w) w = TRUE;
-    if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) w = WA_ACTIVE;
-    if (m == WM_SETCURSOR && g_hide_pointer && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
+    extern int nfs_menu_wndproc(HWND, UINT, WPARAM, LPARAM, LRESULT *);
+    LRESULT r;
+    if (nfs_menu_wndproc(h, m, w, l, &r)) return r;
+    if (keep_running()) {
+        if (m == WM_ACTIVATEAPP && !w) w = TRUE;
+        if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) w = WA_ACTIVE;
+    }
+    if (m == WM_SETCURSOR && nfs_setting(SET_HIDE_POINTER) && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
     return CallWindowProcA(g_game_wndproc, h, m, w, l);
 }
 static void maybe_background(HWND hwnd) {
-    const char *e = getenv("NFSU2_BACKGROUND");
-    int streaming = nfs_stream_wanted();
-    if (!streaming && (!e || *e != '1')) return;
     if (g_game_wndproc || !hwnd) return;
-    if (streaming) {
-        const char *hp = getenv("LARECOMP_HIDE_CURSOR");
-        g_hide_pointer = !(hp && *hp == '0');
-    }
     g_game_wndproc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)bg_wndproc);
-    NFS_LOG(D3D9, "%s: window %p keeps running when inactive (wndproc %p)%s",
-            streaming ? "streaming" : "NFSU2_BACKGROUND", hwnd, g_game_wndproc,
-            g_hide_pointer ? "; pointer hidden over it" : "");
+    NFS_LOG(D3D9, "window %p: our subclass (menu; keeps running when inactive: %s; pointer hidden over it: %s)",
+            hwnd, keep_running() ? "yes" : "no", nfs_setting(SET_HIDE_POINTER) ? "yes" : "no");
 }
 
 /* While streaming, the window is borderless over the main display (the one
@@ -304,16 +308,43 @@ static void patch_slot(uint32_t *slot, void *fn, void **orig) {
     VirtualProtect(slot, 4, old, &old);
 }
 static HRESULT __stdcall hk_reset(void *dev, void *pp) {
+    extern void nfs_overlay_reset(int before);
     if (pp) nfs_widescreen_set_resolution(((uint32_t *)pp)[0], ((uint32_t *)pp)[1]);
     if (g_nfs_windowed && pp) make_windowed((uint32_t *)pp, 0);
-    return g_orig_reset(dev, pp);
+    nfs_overlay_reset(1);
+    HRESULT hr = g_orig_reset(dev, pp);
+    if (hr == 0) nfs_overlay_reset(0);
+    return hr;
+}
+/* Present: the overlay (frame rate, our menu: src/ui/menu.cpp) draws into the frame first */
+typedef HRESULT (__stdcall *present_t)(void *, const RECT *, const RECT *, HWND, const void *);
+static present_t g_orig_present;
+static HRESULT __stdcall hk_present(void *dev, const RECT *src, const RECT *dst, HWND w, const void *rgn) {
+    extern HRESULT nfs_overlay_present(void *, present_t, const RECT *, const RECT *, HWND, const void *);
+    return nfs_overlay_present(dev, g_orig_present, src, dst, w, rgn);
+}
+/* Direct3D 9 puts another function in the device's Present slot after the first frame: the hook goes back in
+ * (checked at each EndScene) and calls that one from then on. */
+static void overlay_keep_hooked(uint32_t dev) {
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("NFSU2_PRESENT_HOOK"); off = e && *e == '0'; }
+    if (off || !dev || !g_orig_present) return;
+    uint32_t *slot = &(*(uint32_t **)(uintptr_t)dev)[D_PRESENT];
+    if (*slot == (uint32_t)(uintptr_t)hk_present) return;
+    static int n;
+    if (n++ < 4) NFS_LOG(D3D9, "Present slot changed to %08X: hooked again", *slot);
+    patch_slot(slot, (void *)hk_present, (void **)&g_orig_present);
 }
 static HRESULT __stdcall hk_create(void *d3d, UINT ad, UINT type, HWND focus, DWORD flags, void *pp, void **out) {
     if (pp) nfs_widescreen_set_resolution(((uint32_t *)pp)[0], ((uint32_t *)pp)[1]);
     if (g_nfs_windowed && pp) make_windowed((uint32_t *)pp, (uint32_t)(uintptr_t)focus);
     HRESULT hr = g_orig_create(d3d, ad, type, focus, flags, pp, out);
     if (hr == 0 && out && *out)
+    {
         patch_slot(&(*(uint32_t **)*out)[D_RESET], (void *)hk_reset, (void **)&g_orig_reset);
+        if (!getenv("NFSU2_PRESENT_HOOK") || *getenv("NFSU2_PRESENT_HOOK") != '0')
+            patch_slot(&(*(uint32_t **)*out)[D_PRESENT], (void *)hk_present, (void **)&g_orig_present);
+    }
     return hr;
 }
 /* Called by the Direct3DCreate9 shim with the new IDirect3D9. */

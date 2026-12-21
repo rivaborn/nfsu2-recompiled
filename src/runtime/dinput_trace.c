@@ -16,6 +16,7 @@
 #include "recomp_types.h"
 #include "nfs_log.h"
 #include "nfs_runtime.h"
+#include "settings.h"
 #include <stdlib.h>
 
 /* ---- synthetic input (testing without focus) ----
@@ -24,14 +25,14 @@
  * press event with that uAppData, and the following one the release. The
  * window needs no focus: a failing GetDeviceData is turned into S_OK. Enter is
  * appdata 0x20, Escape 0x1F in the tested build. */
-static struct { uint32_t app, at, state; } g_tap[16];
+static struct { uint32_t app, at, state; } g_tap[64];
 static int g_ntap;
 static DWORD g_t0;
 static void tap_init(void) {
     static int done; if (done) return; done = 1;
     g_t0 = GetTickCount();
     const char *e = getenv("NFSU2_TAP");
-    while (e && *e && g_ntap < 16) {
+    while (e && *e && g_ntap < 64) {
         char *end; g_tap[g_ntap].app = strtoul(e, &end, 16);
         if (*end != '@') break;
         g_tap[g_ntap].at = strtoul(end + 1, &end, 10); g_ntap++;
@@ -173,10 +174,74 @@ int nfs_dinput_post(uint32_t fn, const uint32_t *a, uint32_t ret) {
  * keyboard device yields the slot the game's action-mapped device uses. */
 typedef HRESULT (__stdcall *getdata_t)(void *, DWORD, void *, DWORD *, DWORD);
 static getdata_t g_orig_getdata;
+/* Keys pressed while our menu was open (src/ui/menu.cpp) wait in DirectInput's buffer: they are
+ * dropped for a moment after it closes, so the Enter that chose a menu row doesn't also reach the game. */
+static volatile DWORD g_drop_until;
+static void *volatile g_mouse;       /* the game's mouse (read as DIMOUSESTATE2, 20 bytes) */
+void nfs_dinput_menu(int open) {
+    if (open) {
+        void *m = g_mouse;           /* (an exclusive mouse hides the pointer and takes its messages: let go) */
+        if (m) ((HRESULT (__stdcall *)(void *))(uintptr_t)(*(uint32_t **)m)[8])(m);   /* Unacquire */
+    } else {
+        g_drop_until = GetTickCount() + 300;
+    }
+}
+/* The controller's Back / Start as the game's own keys (sdl_pad.c select_start_keys): Start is Menu Select in the
+ * menus (Enter's action), Back is Menu Back (Esc's); in a race both are Pause (Esc's action there). The action is
+ * looked up in the action format the game uses now, by its keyboard semantic, and handed to the game as a press and
+ * a release in the keyboard's next reads. */
+#define RACE_FORMAT 0x86F348u
+static const uint32_t *volatile g_active_format;     /* DIACTIONFORMATA the game set last (hk_setmap) */
+static uint32_t format_app_for_key(const uint32_t *f, uint32_t dik) {
+    if (!f || !f[4] || f[1] < 40) return 0;
+    for (uint32_t i = 0; i < f[3]; i++) {
+        const uint32_t *a = (const uint32_t *)(uintptr_t)(f[4] + i * f[1]);
+        if (a[1] == (0x81000400u | dik)) return a[0] ? a[0] : 0xFFFFFFFFu;
+    }
+    return 0;
+}
+static SRWLOCK g_padkey_lock = SRWLOCK_INIT;
+static uint32_t g_padkey_q[8];   /* appdata, the release with bit 31 set */
+static int g_padkey_n;
+void nfs_dinput_pad_key(int start) {
+    const uint32_t *f = g_active_format;
+    int race = f && (uint32_t)(uintptr_t)f == RACE_FORMAT;
+    uint32_t app = format_app_for_key(f, start && !race ? 0x1C /* DIK_RETURN */ : 0x01 /* DIK_ESCAPE */);
+    if (!app) return;
+    if (app == 0xFFFFFFFFu) app = 0;
+    NFS_LOG(WIN32, "pad: %s -> the game's action %02X (%s)", start ? "Start (+)" : "Back (-)", app,
+            race ? "race: Pause" : start ? "Menu Select" : "Menu Back");
+    AcquireSRWLockExclusive(&g_padkey_lock);
+    if (g_padkey_n <= 6) { g_padkey_q[g_padkey_n++] = app; g_padkey_q[g_padkey_n++] = app | 0x80000000u; }
+    ReleaseSRWLockExclusive(&g_padkey_lock);
+}
+/* appends at most one queued event (a press, or later its release) to a read: one change per read, as a key gives */
+static int padkey_inject(uint32_t *od, DWORD *cnt, DWORD want) {
+    if (!g_padkey_n || *cnt >= want) return 0;
+    static DWORD last;
+    if (GetTickCount() - last < 60) return 0;   /* (a press and its release a few frames apart) */
+    AcquireSRWLockExclusive(&g_padkey_lock);
+    int done = 0;
+    if (g_padkey_n) {
+        uint32_t e = g_padkey_q[0], *r = od + *cnt * 5;
+        r[0] = 0; r[1] = e & 0x80000000u ? 0 : 0x80; r[2] = GetTickCount(); r[3] = 0; r[4] = e & 0x7FFFFFFFu;
+        (*cnt)++;
+        memmove(g_padkey_q, g_padkey_q + 1, --g_padkey_n * sizeof g_padkey_q[0]);
+        last = GetTickCount();
+        done = 1;
+    }
+    ReleaseSRWLockExclusive(&g_padkey_lock);
+    return done;
+}
 static HRESULT __stdcall hk_getdata(void *dev, DWORD cb, void *od, DWORD *cnt, DWORD flags) {
+    DWORD want = cnt ? *cnt : 0;   /* (in: room for events; out: events returned) */
     HRESULT hr = g_orig_getdata(dev, cb, od, cnt, flags);
+    if (hr >= 0 && cnt && (int)(g_drop_until - GetTickCount()) > 0) *cnt = 0;
+    if (cb == 0x14 && od && cnt && !(flags & 1 /* DIGDD_PEEK */) && g_padkey_n) {
+        if (hr < 0) *cnt = 0;
+        if (padkey_inject((uint32_t *)od, cnt, want)) hr = 0;
+    }
     if (g_ntap && cb == 0x14 && od && cnt) {
-        DWORD want = *cnt;
         uint32_t a[4] = { (uint32_t)(uintptr_t)dev, cb, (uint32_t)(uintptr_t)od, (uint32_t)(uintptr_t)cnt };
         if ((hr < 0 || *cnt == 0) && want) { if (tap_inject(a)) hr = 0; }
     }
@@ -198,10 +263,10 @@ typedef HRESULT (__stdcall *getcaps_t)(void *, void *);
 static setcoop_t g_orig_setcoop;
 static getcaps_t g_getcaps;
 static int background_pad_wanted(void) {
-    const char *off = getenv("LARECOMP_BACKGROUND_PAD"), *bg = getenv("NFSU2_BACKGROUND");
+    const char *off = getenv("LARECOMP_BACKGROUND_PAD");
     extern int nfs_stream_wanted(void);
     if (off && *off == '0') return 0;
-    return nfs_stream_wanted() || (bg && *bg == '1');
+    return nfs_stream_wanted() || nfs_setting(SET_KEEP_RUNNING);
 }
 static HRESULT __stdcall hk_setcoop(void *dev, HWND hwnd, DWORD flags) {
     if ((flags & DISCL_FOREGROUND_) && g_getcaps && background_pad_wanted()) {
@@ -218,6 +283,87 @@ static HRESULT __stdcall hk_setcoop(void *dev, HWND hwnd, DWORD flags) {
         }
     }
     return g_orig_setcoop(dev, hwnd, flags);
+}
+
+/* ---- SetActionMap vtable hook: which actions the game asks for ----
+ * The game maps its actions with DirectInput action mapping: each action has
+ * an application code (uAppData, what GetDeviceData returns) and a semantic
+ * (DIAXIS_DRIVINGR_STEER, DIKEYBOARD_UP, ...). Every action format the game
+ * sets is logged once in full, and the last one set is kept (the controller
+ * layer finds the code of an action by its semantic in it). */
+typedef HRESULT (__stdcall *setmap_t)(void *, void *, const char *, DWORD);
+static setmap_t g_orig_setmap;
+/* (g_active_format: DIACTIONFORMATA the game set last, defined above) */
+const uint32_t *nfs_dinput_active_format(void) { return g_active_format; }
+static setmap_t g_orig_buildmap;
+static void dump_format(const void *fmt);
+static HRESULT __stdcall hk_buildmap(void *dev, void *fmt, const char *user, DWORD flags) {
+    HRESULT hr = g_orig_buildmap(dev, fmt, user, flags);
+    dump_format(fmt);
+    return hr;
+}
+static HRESULT __stdcall hk_setmap(void *dev, void *fmt, const char *user, DWORD flags) {
+    HRESULT hr = g_orig_setmap(dev, fmt, user, flags);
+    const uint32_t *f = (const uint32_t *)fmt;
+    dump_format(fmt);
+    if (f && f[3] && f[4]) g_active_format = f;
+    return hr;
+}
+static void dump_format(const void *fmt) {
+    const uint32_t *f = (const uint32_t *)fmt;
+    if (f && f[3] && f[4]) {
+        static const void *dumped[16]; static int ndumped;
+        int seen = 0;
+        for (int k = 0; k < ndumped; k++) if (dumped[k] == fmt) seen = 1;
+        if (!seen && ndumped < 16) {
+            dumped[ndumped++] = fmt;
+            NFS_LOG(WIN32, "action format %p: %u actions, axis range %d..%d", fmt, f[3], (int)f[11], (int)f[12]);
+            const uint32_t *act = (const uint32_t *)(uintptr_t)f[4];
+            for (uint32_t k = 0; k < f[3]; k++, act += f[1] / 4) {
+                const char *nm = act[3] > 0x10000 ? (const char *)(uintptr_t)act[3] : "";
+                NFS_LOG(WIN32, "  action %2u app %02X semantic %08X flags %X how %X \"%.32s\"", k, act[0], act[1], act[2], act[9], nm);
+            }
+        }
+    }
+}
+
+/* ---- joystick calls: the data format and axis ranges are logged; state reads go through SDL ---- */
+typedef HRESULT (__stdcall *setfmt_t)(void *, const uint32_t *);
+typedef HRESULT (__stdcall *setprop_t)(void *, const void *, const uint32_t *);
+typedef HRESULT (__stdcall *getstate_t)(void *, DWORD, void *);
+static setfmt_t g_orig_setfmt; static setprop_t g_orig_setprop; static getstate_t g_orig_getstate;
+static HRESULT __stdcall hk_setfmt(void *dev, const uint32_t *f) {
+    HRESULT hr = g_orig_setfmt(dev, f);
+    /* DIDATAFORMAT: dwSize, dwObjSize, dwFlags, dwDataSize, dwNumObjs, rgodf (DIOBJECTDATAFORMAT: pguid, dwOfs, dwType, dwFlags) */
+    NFS_LOG(WIN32, "dinput %p SetDataFormat: flags %X datasize %u objects %u -> %08lX", dev, f[2], f[3], f[4], (unsigned long)hr);
+    const uint32_t *o = (const uint32_t *)(uintptr_t)f[5];
+    for (uint32_t k = 0; k < f[4] && k < 48; k++, o += 4) {
+        const uint32_t *g = (const uint32_t *)(uintptr_t)o[0];
+        NFS_LOG(WIN32, "  obj %2u guid %08X ofs %3u type %08X flags %X", k, g ? g[0] : 0, o[1], o[2], o[3]);
+    }
+    return hr;
+}
+static HRESULT __stdcall hk_setprop(void *dev, const void *guid, const uint32_t *ph) {
+    HRESULT hr = g_orig_setprop(dev, guid, ph);
+    /* DIPROPHEADER dwSize, dwHeaderSize, dwObj, dwHow; DIPROPRANGE adds lMin, lMax */
+    NFS_LOG(WIN32, "dinput %p SetProperty %u obj %u how %u size %u: %d %d -> %08lX", dev, (unsigned)(uintptr_t)guid,
+            ph[2], ph[3], ph[0], ph[0] >= 20 ? (int)ph[4] : 0, ph[0] >= 24 ? (int)ph[5] : 0, (unsigned long)hr);
+    return hr;
+}
+typedef HRESULT (__stdcall *getprop_t)(void *, const void *, uint32_t *);
+static getprop_t g_getprop;
+static uint32_t dev_vidpid(const void *dev) {
+    uint32_t p[5] = { 20, 16, 0, 0 /* DIPH_DEVICE */, 0 };           /* DIPROPDWORD */
+    return g_getprop && g_getprop((void *)dev, (const void *)(uintptr_t)24 /* DIPROP_VIDPID */, p) == 0 ? p[4] : 0;
+}
+/* Joysticks (the game reads them as DIJOYSTATE2, 272 bytes) take their state from SDL3 when it has
+ * the controller (sdl_pad.c); the device's own read is still made, and its result ignored. */
+static HRESULT __stdcall hk_getstate(void *dev, DWORD cb, void *data) {
+    extern int nfs_pad_fill(const void *, void *, uint32_t (*)(const void *));
+    HRESULT hr = g_orig_getstate(dev, cb, data);
+    if (cb == 20) g_mouse = dev;
+    if (cb == 272 && data && nfs_pad_fill(dev, data, dev_vidpid)) return 0;
+    return hr;
 }
 
 void nfs_dinput_hook(uint32_t di8) {
@@ -239,6 +385,20 @@ void nfs_dinput_hook(uint32_t di8) {
     g_orig_setcoop = (setcoop_t)(uintptr_t)dvt[13];
     dvt[13] = (uint32_t)(uintptr_t)hk_setcoop;
     VirtualProtect(&dvt[13], 4, old, &old);
+#define HOOK(slot, orig, fn) do { VirtualProtect(&dvt[slot], 4, PAGE_EXECUTE_READWRITE, &old); \
+        *(uint32_t *)&(orig) = dvt[slot]; dvt[slot] = (uint32_t)(uintptr_t)(fn); VirtualProtect(&dvt[slot], 4, old, &old); } while (0)
+    g_getprop = (getprop_t)(uintptr_t)dvt[5];
+    HOOK(6, g_orig_setprop, hk_setprop);
+    HOOK(9, g_orig_getstate, hk_getstate);
+    HOOK(11, g_orig_setfmt, hk_setfmt);
+    VirtualProtect(&dvt[29], 4, PAGE_EXECUTE_READWRITE, &old);
+    g_orig_buildmap = (setmap_t)(uintptr_t)dvt[29];
+    dvt[29] = (uint32_t)(uintptr_t)hk_buildmap;
+    VirtualProtect(&dvt[29], 4, old, &old);
+    VirtualProtect(&dvt[30], 4, PAGE_EXECUTE_READWRITE, &old);
+    g_orig_setmap = (setmap_t)(uintptr_t)dvt[30];
+    dvt[30] = (uint32_t)(uintptr_t)hk_setmap;
+    VirtualProtect(&dvt[30], 4, old, &old);
     ((ULONG (__stdcall *)(void *))(uintptr_t)dvt[2])(dev);     /* Release */
     NFS_LOG(WIN32, "dinput: GetDeviceData hooked (vtable %08X)", (uint32_t)(uintptr_t)dvt);
 }

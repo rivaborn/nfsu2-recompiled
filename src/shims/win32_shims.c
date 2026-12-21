@@ -271,6 +271,7 @@ static void shim_ExitProcess(void) {
     UINT code = ARG(0);
     NFS_LOG(BOOT, "ExitProcess(%u)", code);
     nfs_stream_end();
+    { extern void guide_block_end(void); guide_block_end(); }   /* Game Bar's setting put back (guide_block.c) */
     nfs_log_flush();
     ExitProcess(code);
 }

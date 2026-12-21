@@ -1,0 +1,1 @@
+Dear ImGui 1.91.9 (MIT, LICENSE.txt): the core and the Direct3D 9 backend, copied from nxrecomp third_party/imgui (50609aa).

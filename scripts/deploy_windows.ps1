@@ -1,11 +1,11 @@
-﻿<#
+<#
 .SYNOPSIS
   Deploy the Windows build to a games folder: build\NFSU2-Recompiled.exe (+ .pdb) and the launchers. The game
   launcher's tile shows the cover the Launcher repository's tools/fetch_covers.py fetches (icons\NFSU2.png), so no
   icon.png goes in the game folder (one there would win over it).
 
 .DESCRIPTION
-  <Dest>\build\       NFSU2-Recompiled.exe, .pdb; save\save_0 (the game's profiles) and logs\ are made at the first run
+  <Dest>\build\       NFSU2-Recompiled.exe, .pdb, SDL3.dll, fonts\ (the menu's); settings.ini (the menu's settings), save\save_0 (the game's profiles) and logs\ are made at the first run
   <Dest>\*.bat        launchers\*.bat: Play, Stream to TV, Stream to TV (blank this PC)
   <Dest>\game.path    the installed game's folder (the one holding SPEED2.EXE), read by the launchers
 
@@ -31,6 +31,12 @@ foreach ($p in Get-Process NFSU2-Recompiled -ErrorAction SilentlyContinue) {
 $build = Join-Path $Dest 'build'
 New-Item -ItemType Directory -Force $build | Out-Null
 Copy-Item $exe, (Join-Path $repo 'build\NFSU2-Recompiled.pdb') $build -Force
+# SDL3.dll (32-bit, downloaded by the build): controllers DirectInput cannot read, such as the Switch Pro Controller over USB
+$sdl = Join-Path $repo 'build\SDL3.dll'
+if (Test-Path $sdl) { Copy-Item $sdl $build -Force } else { Write-Warning 'build\SDL3.dll is missing: controllers will be read by DirectInput only' }
+# fonts\Baloo2-SemiBold.ttf + OFL.txt (copied by the build): our menu's and the start screen's font
+$fonts = Join-Path $repo 'build\fonts'
+if (Test-Path $fonts) { Copy-Item $fonts $build -Recurse -Force } else { Write-Warning 'build\fonts is missing: the menu falls back to Segoe UI' }
 Copy-Item (Join-Path $repo 'launchers\*.bat') $Dest -Force
 # game.path: one line, no trailing newline issues for "set /p"
 [IO.File]::WriteAllText((Join-Path $Dest 'game.path'), (Resolve-Path $GameRoot).Path)

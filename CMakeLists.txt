@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(NFSU2Recompiled C)
+project(NFSU2Recompiled C CXX)
 
 # Windows bring-up host: 32-bit, MSVC (native32's bridge is MSVC x86 inline asm).
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -48,6 +48,18 @@ add_executable(NFSU2-Recompiled
   src/runtime/dinput_trace.c
   src/runtime/native_range.c
   src/runtime/stream.c
+  src/runtime/sdl_pad.c
+  src/runtime/guide_block.c
+  src/runtime/audio_focus.c
+  src/ui/settings.c
+  src/ui/menu.cpp
+  src/ui/option_rows.cpp
+  third_party/imgui/imgui.cpp
+  third_party/imgui/imgui_draw.cpp
+  third_party/imgui/imgui_tables.cpp
+  third_party/imgui/imgui_widgets.cpp
+  third_party/imgui/imgui_demo.cpp
+  third_party/imgui/backends/imgui_impl_dx9.cpp
   ${RT}/hybrid/hybrid.c
   src/shims/win32_shims.c
   src/platform/nfs_log.c
@@ -64,13 +76,51 @@ elseif(NOT NFSU2_EXE_BUILD STREQUAL "")
   message(FATAL_ERROR "Unknown NFSU2_EXE_BUILD '${NFSU2_EXE_BUILD}': add config/hooks-<build>.txt and its table in src/runtime/widescreen.c")
 endif()
 target_compile_definitions(NFSU2-Recompiled PRIVATE ${COMMON_DEFS} ${EXE_BUILD_DEFS})
-target_include_directories(NFSU2-Recompiled PRIVATE ${COMMON_INC} "${CMAKE_SOURCE_DIR}/third_party/myscreen")
+target_include_directories(NFSU2-Recompiled PRIVATE ${COMMON_INC} "${CMAKE_SOURCE_DIR}/third_party/myscreen"
+  "${CMAKE_SOURCE_DIR}/src/ui" "${CMAKE_SOURCE_DIR}/third_party/imgui")
 target_compile_options(NFSU2-Recompiled PRIVATE /W3 /Zi)
 set_source_files_properties(src/host/main.c src/runtime/nfs_runtime.c src/runtime/overrides.c src/runtime/widescreen.c
   src/shims/win32_shims.c src/platform/nfs_log.c PROPERTIES COMPILE_OPTIONS /O2)
+set_source_files_properties(src/ui/menu.cpp src/ui/option_rows.cpp third_party/imgui/imgui.cpp
+  third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
+  third_party/imgui/imgui_demo.cpp third_party/imgui/backends/imgui_impl_dx9.cpp PROPERTIES COMPILE_OPTIONS "/O2;/EHsc")
 # Base away from the guest image (0x400000-0x932000), no ASLR for a stable
 # layout, a large stack because every guest call is a host call.
 target_link_options(NFSU2-Recompiled PRIVATE
   /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000
   /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO)
-target_link_libraries(NFSU2-Recompiled PRIVATE kernel32 user32 winmm dbghelp winhttp)
+target_link_libraries(NFSU2-Recompiled PRIVATE kernel32 user32 winmm dbghelp winhttp d3d9 ole32 advapi32 shell32)
+# the menu's font (Baloo 2, OFL) beside the exe: fonts\Baloo2-SemiBold.ttf
+add_custom_command(TARGET NFSU2-Recompiled POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:NFSU2-Recompiled>/fonts"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/third_party/fonts/Baloo2/Baloo2-SemiBold.ttf"
+          "${CMAKE_SOURCE_DIR}/third_party/fonts/Baloo2/OFL.txt" "$<TARGET_FILE_DIR:NFSU2-Recompiled>/fonts/")
+
+# SDL3.dll (32-bit) beside the exe: src/runtime/sdl_pad.c loads it at run time to read controllers
+# DirectInput cannot (the Switch Pro Controller over USB, for one). The official release build is
+# downloaded once, checked against its published SHA-256; without it the game still runs and reads
+# controllers through DirectInput alone. -DNFSU2_SDL3_DLL=<path> uses a copy already on disk.
+set(NFSU2_SDL3_VERSION 3.4.22)
+set(NFSU2_SDL3_SHA256 e6b549abf20568a9c841fe75bc8a44452620ce1d464707de344a9a7de1d9828b)
+set(NFSU2_SDL3_DLL "" CACHE FILEPATH "SDL3.dll (32-bit) to put beside the exe; empty = download the release")
+if(NOT NFSU2_SDL3_DLL)
+  set(_sdl_zip "${CMAKE_BINARY_DIR}/_deps/SDL3-${NFSU2_SDL3_VERSION}-win32-x86.zip")
+  set(_sdl_dir "${CMAKE_BINARY_DIR}/_deps/SDL3-${NFSU2_SDL3_VERSION}-win32-x86")
+  if(NOT EXISTS "${_sdl_dir}/SDL3.dll")
+    file(DOWNLOAD "https://github.com/libsdl-org/SDL/releases/download/release-${NFSU2_SDL3_VERSION}/SDL3-${NFSU2_SDL3_VERSION}-win32-x86.zip"
+      "${_sdl_zip}" EXPECTED_HASH SHA256=${NFSU2_SDL3_SHA256} STATUS _sdl_status TLS_VERIFY ON)
+    list(GET _sdl_status 0 _sdl_code)
+    if(_sdl_code EQUAL 0)
+      file(ARCHIVE_EXTRACT INPUT "${_sdl_zip}" DESTINATION "${_sdl_dir}")
+    else()
+      message(WARNING "SDL3 ${NFSU2_SDL3_VERSION} could not be downloaded (${_sdl_status}): no SDL3.dll beside the exe, controllers through DirectInput only")
+    endif()
+  endif()
+  if(EXISTS "${_sdl_dir}/SDL3.dll")
+    set(NFSU2_SDL3_DLL "${_sdl_dir}/SDL3.dll")
+  endif()
+endif()
+if(NFSU2_SDL3_DLL)
+  add_custom_command(TARGET NFSU2-Recompiled POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NFSU2_SDL3_DLL}" "$<TARGET_FILE_DIR:NFSU2-Recompiled>/SDL3.dll")
+endif()

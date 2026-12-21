@@ -1,7 +1,7 @@
 /*
  * main.c - Windows host for the recompiled SPEED2.EXE (pcrecomp native32).
  *
- *   NFSU2-Recompiled.exe [--game-root DIR] [--save-dir DIR] [--tv] [--fullscreen|--windowed]
+ *   NFSU2-Recompiled.exe [--game-root DIR] [--save-dir DIR] [--tv] [--play] [--fullscreen|--windowed]
  *                        [--trace-native] [--trace-callbacks]
  *                        [pcrecomp trace options, see recomp_trace_help]
  *
@@ -155,12 +155,13 @@ int main(int argc, char **argv) {
     char logdir[MAX_PATH] = "logs";
     const char *root_arg = getenv("NFSU2_ROOT");
     const char *save_arg = getenv("NFSU2_SAVE_DIR");
-    int tv = 0;
+    int tv = 0, play = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game-root") && i + 1 < argc) root_arg = argv[++i];
         else if (!strcmp(argv[i], "--log-dir") && i + 1 < argc) strncpy(logdir, argv[++i], MAX_PATH - 1);
         else if (!strcmp(argv[i], "--save-dir") && i + 1 < argc) save_arg = argv[++i];
         else if (!strcmp(argv[i], "--tv")) tv = 1;
+        else if (!strcmp(argv[i], "--play")) play = 1;
         else if (!strcmp(argv[i], "--trace-native")) native32_trace_native = 1;
         else if (!strcmp(argv[i], "--fullscreen")) { extern int g_nfs_windowed; g_nfs_windowed = 0; }
         else if (!strcmp(argv[i], "--windowed")) { extern int g_nfs_windowed; g_nfs_windowed = 1; }
@@ -255,8 +256,13 @@ int main(int argc, char **argv) {
     /* Stream to TV: wait for the TV before the game opens its window, so the
      * window opens on the display Sunshine captures. The stream needs a
      * window, not exclusive full screen (d3d9_trace.c make_stream_window). */
+    { extern void nfs_settings_load(void); nfs_settings_load(); }   /* settings.ini beside the exe (src/ui/settings.c) */
+    { extern void nfs_pad_start(void); nfs_pad_start(); }   /* controllers through SDL3 (sdl_pad.c) */
+    { extern void nfs_audio_focus_init(void); nfs_audio_focus_init(); }   /* sound in the background (audio_focus.c) */
+    { extern void guide_block_begin(void); guide_block_begin(); }   /* the Xbox button kept for the game (guide_block.c) */
     nfs_stream_begin(tv);
     if (nfs_stream_wanted()) { extern int g_nfs_windowed; g_nfs_windowed = 1; }
+    { extern void nfs_start_screen(int skip); nfs_start_screen(play); }   /* PLAY / SETTINGS / QUIT (src/ui/menu.cpp) */
     NFS_LOG(BOOT, "entering original entry point 0x%08X", entry);
     nfs_log_flush();
     /* The game runs on its own host thread: every guest call is a host C call,
@@ -268,11 +274,26 @@ int main(int argc, char **argv) {
     HANDLE th = CreateThread(NULL, GAME_THREAD_STACK, game_thread, (void *)(uintptr_t)entry,
                              STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     nfs_profiler_start(th);
-    WaitForSingleObject(th, INFINITE);
+    /* The main thread keeps the start screen's window (src/ui/menu.cpp) until the game's window shows, so it
+     * handles window messages while it waits for the game. */
+    {
+        extern void nfs_start_screen_handoff(void);
+        for (;;) {
+            DWORD w = MsgWaitForMultipleObjects(1, &th, FALSE, 100, QS_ALLINPUT);
+            if (w == WAIT_OBJECT_0) break;
+            MSG m;
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            nfs_start_screen_handoff();
+        }
+    }
     DWORD rc = 0;
     GetExitCodeThread(th, &rc);
     NFS_LOG(BOOT, "entry point returned (eax=%08lX)", rc);
     nfs_stream_end();
+    { extern void guide_block_end(void); guide_block_end(); }
     nfs_log_flush();
     return (int)rc;
 }

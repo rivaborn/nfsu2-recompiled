@@ -220,6 +220,43 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
   The game keeps its own resolution, stretched to the display: choose a 16:9 one for a TV. Code: `src/runtime/stream.c`
   (ported from nxrecomp's `runtime/stream.c`, without its HDR check: the game renders SDR through Direct3D 9).
 
+### Windows: controllers, our menu and the start screen
+
+- **Controllers through SDL3.** `SDL3.dll` (3.4.22, 32-bit, downloaded and hash-checked by the build) reads every
+  controller (Xbox, PlayStation, Switch Pro, Joy-Con), also those DirectInput reads nothing from, such as a Switch
+  Pro Controller over USB. The host hands their merged state to the game as one DirectInput joystick in an Xbox
+  layout (`src/runtime/sdl_pad.c`); controllers SDL3 doesn't read stay plain DirectInput. The triggers are on both
+  Z and Z Rotation (the game's default Throttle / Brake binding). **Back / Start** (- / + on a Switch controller)
+  are the game's Select and Start, handed to it as its own keyboard actions: Start chooses in its menus and Back
+  goes back; in a race either one pauses. What each other button does is the game's Options > Controls > Joypad.
+- **Our menu** (`src/ui/menu.cpp`, Dear ImGui on the game's own Direct3D 9 device, the look of nxrecomp's): the
+  Xbox / PS / Home button, Back + Start together, or F1 opens it; B / Esc closes it. The game waits underneath (its
+  frame frozen, its sound muted). Tabs: Controls, Video, Advanced, Quit. The settings are in `build\settings.ini`;
+  an environment variable below overrides one for a run (the menu shows that row greyed, naming the variable).
+- **Start screen** before the game: PLAY / SETTINGS / QUIT, on the display the game will use (the TV's when
+  streaming). The first PLAY explains how to open the menu.
+- **Frame rate** in the top right corner, with the HDR state: always a green "HDR Off" (the game draws SDR).
+- **Xbox button only for the game**: while the game runs, Windows' Game Bar doesn't take the Xbox / PS / Home button
+  (its setting is put back when the game ends, or at the next start after a crash; `src/runtime/guide_block.c`).
+- **In the background** the game keeps running, with its sound and the controller, when another window has the
+  focus; keyboard and mouse go to the focused window. No mouse pointer over the game's picture.
+
+| Setting (menu)                        | `settings.ini`                   | Default | For one run                         |
+| ------------------------------------- | -------------------------------- | ------- | ----------------------------------- |
+| Video > Show FPS                      | `show_fps`                       | on      | `NFSU2_SHOW_FPS=0/1`                |
+| Controls > Face buttons               | `face_buttons_by_label`          | label   | `NFSU2_PAD_POSITIONAL=1`            |
+| Controls > Stick dead zone            | `stick_deadzone`                 | 15 %    | `NFSU2_PAD_DEADZONE=0..50`          |
+| Advanced > Keep running in background | `keep_running_in_background`     | on      | `NFSU2_BACKGROUND=0/1`              |
+| Advanced > Hide the mouse pointer     | `hide_pointer`                   | on      | `LARECOMP_HIDE_CURSOR=0/1`          |
+| Advanced > Xbox button only for game  | `guide_button_only_for_the_game` | on      | `LARECOMP_GUIDE_BLOCK=0/1`          |
+| Advanced > Start screen               | `start_screen`                   | on      | `NFSU2_START_SCREEN=0/1`, `--play`  |
+
+Off switches for diagnosis: `NFSU2_SDL_PAD=0` (DirectInput only), `NFSU2_OVERLAY=0` (no frame rate or menu),
+`NFSU2_PRESENT_HOOK=0` (Present not hooked at all), `NFSU2_AUDIO_FOCUS=0` (DirectSound untouched). Tests:
+`NFSU2_MENU_OPEN=<frames>` / `NFSU2_MENU_CLOSE=<frames>` / `NFSU2_MENU_SHOT=<file.bmp>`, `NFSU2_START_SHOT=<file.bmp>`,
+`NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`, `NFSU2_PAD_INJECT=<button>@<ms>`,
+`NFSU2_TAP=<appdata>@<ms>,...` (up to 64).
+
 ---
 
 ## Android Port
