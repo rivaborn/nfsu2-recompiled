@@ -252,10 +252,16 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
 | Advanced > Start screen               | `start_screen`                   | on      | `NFSU2_START_SCREEN=0/1`, `--play`  |
 
 Off switches for diagnosis: `NFSU2_SDL_PAD=0` (DirectInput only), `NFSU2_OVERLAY=0` (no frame rate or menu),
-`NFSU2_PRESENT_HOOK=0` (Present not hooked at all), `NFSU2_AUDIO_FOCUS=0` (DirectSound untouched). Tests:
-`NFSU2_MENU_OPEN=<frames>` / `NFSU2_MENU_CLOSE=<frames>` / `NFSU2_MENU_SHOT=<file.bmp>`, `NFSU2_START_SHOT=<file.bmp>`,
-`NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`, `NFSU2_PAD_INJECT=<button>@<ms>`,
-`NFSU2_TAP=<appdata>@<ms>,...` (up to 64).
+`NFSU2_PRESENT_HOOK=0` (Present not hooked at all), `NFSU2_AUDIO_FOCUS=0` (sound buffers left without
+DSBCAPS_GLOBALFOCUS). Tests: `NFSU2_MENU_OPEN=<frames>` / `NFSU2_MENU_CLOSE=<frames>` / `NFSU2_MENU_SHOT=<file.bmp>`,
+`NFSU2_START_SHOT=<file.bmp>`, `NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`,
+`NFSU2_PAD_INJECT=<button>@<ms>`, `NFSU2_TAP=<appdata>@<ms>,...` (up to 64), `NFSU2_TEST_START_BEHIND=1` (the game's
+window opens behind, as when another app takes the focus while it loads).
+
+The game opening behind another window crashed it while loading the music (sub_0045A4E0 reading 0xBE): its sound
+library hands DirectSound `GetForegroundWindow()` instead of its own window, DirectSound refuses the priority level for
+another app's window, and the sound library gives up half-built. `src/runtime/audio_focus.c` gives DirectSound the
+game's own window instead (always on).
 
 ---
 

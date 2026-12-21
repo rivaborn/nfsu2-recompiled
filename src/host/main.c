@@ -263,6 +263,7 @@ int main(int argc, char **argv) {
     nfs_stream_begin(tv);
     if (nfs_stream_wanted()) { extern int g_nfs_windowed; g_nfs_windowed = 1; }
     { extern void nfs_start_screen(int skip); nfs_start_screen(play); }   /* PLAY / SETTINGS / QUIT (src/ui/menu.cpp) */
+    { extern void nfs_test_start_behind(void); nfs_test_start_behind(); }   /* (test: NFSU2_TEST_START_BEHIND=1) */
     NFS_LOG(BOOT, "entering original entry point 0x%08X", entry);
     nfs_log_flush();
     /* The game runs on its own host thread: every guest call is a host C call,

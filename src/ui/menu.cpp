@@ -840,6 +840,31 @@ static bool menu_tip(float s, ImVec2 ds) {
     return go;
 }
 
+// Test (NFSU2_TEST_START_BEHIND=1): the game starts behind. A window of ours takes the front, locks it
+// (LockSetForegroundWindow) and closes: the foreground is left with no window, and the game's window opens
+// inactive, as when another app takes the focus while the game loads.
+extern "C" void nfs_test_start_behind(void) {
+    const char *e = getenv("NFSU2_TEST_START_BEHIND");
+    if (!e || *e != '1') return;
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"NFSU2TestBehind";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, wc.lpszClassName, L"test", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, NULL, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(h);
+    MSG m;
+    for (int i = 0; i < 20; i++) {
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        Sleep(50);
+    }
+    LockSetForegroundWindow(LSFW_LOCK);
+    DestroyWindow(h);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    NFS_LOG(BOOT, "(test) NFSU2_TEST_START_BEHIND: the game starts with no window of ours in front");
+}
+
 // ---- the start screen's hand-over to the game window
 static BOOL CALLBACK ss_find_game(HWND h, LPARAM lp) {
     DWORD pid = 0;
