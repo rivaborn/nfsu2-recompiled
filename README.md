@@ -260,7 +260,7 @@ Off switches for diagnosis: `NFSU2_SDL_PAD=0` (DirectInput only), `NFSU2_OVERLAY
 DSBCAPS_GLOBALFOCUS). Tests: `NFSU2_MENU_OPEN=<frames>` / `NFSU2_MENU_CLOSE=<frames>` / `NFSU2_MENU_SHOT=<file.bmp>`,
 `NFSU2_START_SHOT=<file.bmp>` (frame 30), `NFSU2_START_RESIZE=<frame>` (the start screen acts as if the display
 became half its size then), `NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`,
-`NFSU2_PAD_INJECT=<button>@<ms>`, `NFSU2_TAP=<appdata>@<ms>,...` (up to 64), `NFSU2_TEST_START_BEHIND=1` (the game's
+`NFSU2_PAD_INJECT=<button>@<ms>`, `NFSU2_TAP=<appdata>@<ms>[+<holdms>],...` (up to 64; `01@100000+85000` holds Throttle), `NFSU2_TEST_START_BEHIND=1` (the game's
 window opens behind, as when another app takes the focus while it loads).
 
 **Speed** (details and measurements: [docs/PERFORMANCE_2026_12_21.md](docs/PERFORMANCE_2026_12_21.md)). Each speed-up
@@ -276,12 +276,15 @@ has an off switch for A/B runs:
 | `NFSU2_KEEP_SLICE_US=n` | 0       | keep it held for up to n µs even when another thread waits (measured slower)                |
 | `NFSU2_KEEP_MIXER=1`    | off     | keep it held across the whole generated mixer (measured slower)                             |
 | `NATIVE32_SPIN=n`       | 64      | pauses a thread spins for the machine before it sleeps (4000: no gain)                      |
+| `NFSU2_DPI_AWARE=0`/`1` | stream  | windows in real pixels; on when streaming (streamed race 43.5 to 52.2 fps), off otherwise   |
 
 Build options: `NFS_GEN_OPT` (`/O2`), `NFS_EXTRA_DEFS` (the release build uses
 `RECOMP_X87_WINDOW;RECOMP_LOCAL_REGS;RECOMP_MEM_QUAL=`), `NFS_NATIVE_RANGE_AID` (off: `NFSU2_NATIVE_RANGE` then
 does nothing). Measuring: `NFSU2_PERF=1` logs every 5 s (`NFSU2_PERF_SEC`) the frame times (median, p95, p99), the
 native calls by thread, the render thread's waits, the machine lock, threads' CPU and memory; `NFSU2_PERF=2` only the
 frame times (the full aid costs a few per cent itself). `D3D_TRACE=1` adds the Direct3D usage report.
+`NFSU2_PROFILE=1` samples the game thread (`NFSU2_PROFILE_FROM=<ms>` starts later; `NFSU2_PROFILE_LINES=1` adds
+source lines). The log always names failed DirectSound calls and Windows' default sound output and its changes.
 
 The game opening behind another window crashed it while loading the music (sub_0045A4E0 reading 0xBE): its sound
 library hands DirectSound `GetForegroundWindow()` instead of its own window, DirectSound refuses the priority level for

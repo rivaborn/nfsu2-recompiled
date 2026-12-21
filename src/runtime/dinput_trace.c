@@ -20,12 +20,13 @@
 #include <stdlib.h>
 
 /* ---- synthetic input (testing without focus) ----
- * NFSU2_TAP="appdata@ms[,appdata@ms...]" (hex appdata, ms since start):
+ * NFSU2_TAP="appdata@ms[+holdms][,...]" (hex appdata, ms since start):
  * at that time the next GetDeviceData of the action-mapped device returns one
- * press event with that uAppData, and the following one the release. The
+ * press event with that uAppData, and the release 150 ms later (or after
+ * holdms: 01@100000+60000 holds Throttle for a minute). The
  * window needs no focus: a failing GetDeviceData is turned into S_OK. Enter is
  * appdata 0x20, Escape 0x1F in the tested build. */
-static struct { uint32_t app, at, state; } g_tap[64];
+static struct { uint32_t app, at, state, hold; } g_tap[64];
 static int g_ntap;
 static DWORD g_t0;
 static void tap_init(void) {
@@ -35,16 +36,18 @@ static void tap_init(void) {
     while (e && *e && g_ntap < 64) {
         char *end; g_tap[g_ntap].app = strtoul(e, &end, 16);
         if (*end != '@') break;
-        g_tap[g_ntap].at = strtoul(end + 1, &end, 10); g_ntap++;
+        g_tap[g_ntap].at = strtoul(end + 1, &end, 10);
+        g_tap[g_ntap].hold = *end == '+' ? strtoul(end + 1, &end, 10) : 150u;
+        g_ntap++;
         e = *end == ',' ? end + 1 : NULL;
     }
-    for (int i = 0; i < g_ntap; i++) NFS_LOG(WIN32, "NFSU2_TAP: appdata %02X at %u ms", g_tap[i].app, g_tap[i].at);
+    for (int i = 0; i < g_ntap; i++) NFS_LOG(WIN32, "NFSU2_TAP: appdata %02X at %u ms, held %u ms", g_tap[i].app, g_tap[i].at, g_tap[i].hold);
 }
 /* returns 1 if it wrote an event into the guest buffer */
 static int tap_inject(const uint32_t *a) {
     DWORD now = GetTickCount() - g_t0;
     for (int i = 0; i < g_ntap; i++) {
-        if (g_tap[i].state >= 2 || now < g_tap[i].at + (g_tap[i].state ? 150u : 0u)) continue;
+        if (g_tap[i].state >= 2 || now < g_tap[i].at + (g_tap[i].state ? g_tap[i].hold : 0u)) continue;
         uint32_t *od = (uint32_t *)(uintptr_t)a[2], *cnt = (uint32_t *)(uintptr_t)a[3];
         if (!od || !cnt || *cnt == 0 && g_tap[i].state == 0 && 0) return 0;
         od[0] = 0; od[1] = g_tap[i].state == 0 ? 0x80 : 0; od[2] = GetTickCount(); od[3] = 0; od[4] = g_tap[i].app;

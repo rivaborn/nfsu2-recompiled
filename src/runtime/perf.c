@@ -81,6 +81,32 @@ static void name_unknown_target(uint32_t fn, uint32_t from) {
 /* (d3d9_trace.c's post, which runs next, names it) */
 }
 
+/* Sound starvation: each thread's DirectSound calls. A sound thread writes ahead into a looping buffer a few calls
+ * each time it runs; if it makes none for longer than the buffer holds, the sound runs dry (a cut-out). Every silence
+ * over 100 ms is logged with its time since start. */
+static uint32_t g_ds_lo, g_ds_hi, g_ds_probe;
+static uint64_t g_t0;
+static struct { DWORD tid; uint64_t last; volatile LONG n; } g_ds[8];
+static void sound_gap(uint32_t fn, DWORD me, uint64_t now) {
+    if (!g_ds_hi) {
+        if ((g_ds_probe++ & 255) != 0) return;
+        HMODULE m = GetModuleHandleA("dsound.dll");
+        if (!m) return;
+        g_ds_lo = (uint32_t)(uintptr_t)m;
+        g_ds_hi = g_ds_lo + ((IMAGE_NT_HEADERS32 *)((char *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew))->OptionalHeader.SizeOfImage;
+    }
+    if (fn < g_ds_lo || fn >= g_ds_hi) return;
+    int k;
+    for (k = 0; k < 8 && g_ds[k].tid && g_ds[k].tid != me; k++) ;
+    if (k == 8) return;
+    if (g_ds[k].tid == me && g_ds[k].last) {
+        double ms = (now - g_ds[k].last) / g_tsc_per_us / 1e3;
+        if (ms > 100) NFS_LOG(CPU, "[perf] sound: t%lu made no DirectSound call for %.0f ms (until %.1f s after start)",
+                              me, ms, (now - g_t0) / g_tsc_per_us / 1e6);
+    }
+    g_ds[k].tid = me; g_ds[k].last = now; InterlockedIncrement(&g_ds[k].n);
+}
+
 void nfs_perf_post(uint32_t fn, int is_present) {
     uint64_t now = __rdtsc();
     if (g_frames_only) {
@@ -98,6 +124,7 @@ void nfs_perf_post(uint32_t fn, int is_present) {
     /* (post runs with the machine held: the tables need no lock of their own) */
     DWORD me = GetCurrentThreadId();
     if (is_present) g_render_tid = me;
+    sound_gap(fn, me, now);
     if (!native32_name(fn)) name_unknown_target(fn, t_from[t_depth]);
     uint32_t h = ((fn ^ me) * 2654435761u) >> 21;
     for (int k = 0; k < NTAB; k++, h = (h + 1) & (NTAB - 1)) {
@@ -279,6 +306,12 @@ static DWORD WINAPI reporter(void *p) {
         }
         NFS_LOG(CPU, "%s", line);
 
+        /* DirectSound calls a second per thread (a sound thread that stops calling has stopped writing ahead) */
+        len = snprintf(line, sizeof line, "[perf] sound: DirectSound calls/s by thread:");
+        for (int i = 0; i < 8 && g_ds[i].tid; i++)
+            len += snprintf(line + len, sizeof line - len, " t%lu %.0f", g_ds[i].tid, InterlockedExchange(&g_ds[i].n, 0) / secs);
+        NFS_LOG(CPU, "%s", line);
+
         {   static LONG f0, p0;
             LONG f = native32_cb_faults, p = native32_cb_patched;
             NFS_LOG(CPU, "[perf] callbacks by fault %.0f/frame (%.0f/s); call sites patched %ld (+%ld)%s", (f - f0) / fr, (f - f0) / secs, p, p - p0,
@@ -312,6 +345,12 @@ void nfs_perf_init(void) {
     if (!e || (*e != '1' && *e != '2')) return;
     g_nfs_perf = 1;
     g_frames_only = *e == '2';
+    {   /* TSC ticks a microsecond now, not only at the first report: start-up gaps are timed too */
+        LARGE_INTEGER qf, q0, q1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+        uint64_t r0 = __rdtsc(); Sleep(20); QueryPerformanceCounter(&q1);
+        g_tsc_per_us = (__rdtsc() - r0) / ((double)(q1.QuadPart - q0.QuadPart) * 1e6 / qf.QuadPart);
+    }
+    g_t0 = __rdtsc();
     native32_lockstat_on = !g_frames_only;
     CreateThread(NULL, 0, reporter, NULL, 0, NULL);
     NFS_LOG(CPU, g_frames_only ? "[perf] on (NFSU2_PERF=2): frame times only" : "[perf] on (NFSU2_PERF=1): frame times, native calls, the machine lock, threads, memory");

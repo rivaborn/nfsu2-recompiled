@@ -75,6 +75,25 @@ generated code (455 MB of C: more memory than this machine has free for one link
 | keep the machine across calls that cannot wait         | `NFSU2_KEEP_CHEAP=1`       | 55.6 against 55.6 fps (4 pairs): no gain   |
 | D3DX effect code as the original machine code          | `NFSU2_NATIVE_RANGE`       | crashed at start (0xC0000029): not pursued |
 
+## Streaming to the TV
+
+The scripted race drives now (`NFSU2_TAP=...,01@100000+85000` holds Throttle). One driving race each, `NFSU2_PERF=2`:
+
+| Setup                                     | fps  | Median frame |
+| ----------------------------------------- | ---- | ------------ |
+| this PC's screen, windowed                | 62.9 | 16.9 ms      |
+| streamed (2560x1440 at 125 %, HDR, AV1)   | 43.5 | 23.0 ms      |
+| streamed, DPI-aware (`NFSU2_DPI_AWARE=1`) | 52.2 | 20.0 ms      |
+
+- Not DPI-aware, the game got a 2048x1152 window on the 125 % stream display, which the compositor stretched every
+  frame. DPI-aware is now the default when streaming.
+- Present stays under 1 ms a frame streamed: the GPU does not limit. The CPU's effective clock fell from ~108 % of
+  base in the menus to ~90 % in the streamed race (the APU shares one power budget with the capture and encoder).
+  The rest of the gap is the power mode: Armoury Crate's mode sets the power limit; the Windows plans named Silent /
+  Performance / Turbo have the same processor settings, so switching only the plan changes nothing.
+- Driving, the game thread's samples: lifted code 67 %, waits ~11 % (lock, GPU), d3d9 and the driver ~9 %, the
+  runtime 5 % (indirect-call lookup 1.4 %), the CRT's float-to-integer helpers ~2 %.
+
 ## Measuring
 
 - `NFSU2_PERF=1`: every 5 s (`NFSU2_PERF_SEC`) the frame times (median, p95, p99, max, over 33/50 ms), native calls by

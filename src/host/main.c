@@ -151,7 +151,6 @@ int main(int argc, char **argv) {
     /* 1. The guest range must be reserved before the loader fills it. */
     if (!getenv("NFSU2_RECOMP_CHILD")) return launch_child();
     void *hold = guest_range_reserved() ? (void *)(uintptr_t)NFS_GUEST_BASE : NULL;
-
     char logdir[MAX_PATH] = "logs";
     const char *root_arg = getenv("NFSU2_ROOT");
     const char *save_arg = getenv("NFSU2_SAVE_DIR");
@@ -169,6 +168,19 @@ int main(int argc, char **argv) {
         else {
             int used = recomp_trace_arg(argc, argv, i);
             if (used > 0) i += used - 1;
+        }
+    }
+    /* DPI awareness: windows in real pixels. Without it a display scaled above 100 % (the stream's 2560x1440 at
+     * 125 %) gets a window of 2048x1152 that Windows' compositor stretches every frame: streamed races ran at 43.5
+     * fps, 52.2 with it (2026-12-21). On when streaming; NFSU2_DPI_AWARE=1 / 0 forces it on / off. Set before any
+     * window exists (the start screen's is the first). Windowed play on this PC keeps it off: its window would
+     * shrink on a scaled screen. */
+    {   const char *d = getenv("NFSU2_DPI_AWARE"), *st = getenv("LARECOMP_STREAM");
+        int on = d && *d ? *d == '1' : tv || (st && *st == '1');
+        if (on) {
+            typedef BOOL (WINAPI *sdac_t)(HANDLE);
+            sdac_t f = (sdac_t)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
+            if (f) f((HANDLE)(intptr_t)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */);
         }
     }
     /* Log dir is resolved against the host's starting directory, before chdir. */
@@ -262,7 +274,8 @@ int main(int argc, char **argv) {
      * window, not exclusive full screen (d3d9_trace.c make_stream_window). */
     { extern void nfs_settings_load(void); nfs_settings_load(); }   /* settings.ini beside the exe (src/ui/settings.c) */
     { extern void nfs_pad_start(void); nfs_pad_start(); }   /* controllers through SDL3 (sdl_pad.c) */
-    { extern void nfs_audio_focus_init(void); nfs_audio_focus_init(); }   /* sound in the background (audio_focus.c) */
+    { extern void nfs_audio_focus_init(void); nfs_audio_focus_init(); }
+    { extern void nfs_audio_watch_start(void); nfs_audio_watch_start(); }   /* default sound output and its changes, logged (audio_watch.c) */   /* sound in the background (audio_focus.c) */
     { extern void guide_block_begin(void); guide_block_begin(); }   /* the Xbox button kept for the game (guide_block.c) */
     {   /* (with the start screen the TV is waited for there, not here: the screen shows at once) */
         extern int nfs_start_screen_shows(int skip);

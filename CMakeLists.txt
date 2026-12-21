@@ -56,6 +56,7 @@ add_executable(NFSU2-Recompiled
   src/runtime/widescreen.c
   src/runtime/d3d9_trace.c
   src/runtime/perf.c
+  src/runtime/audio_watch.c
   src/runtime/dinput_trace.c
   src/runtime/native_range.c
   src/runtime/stream.c

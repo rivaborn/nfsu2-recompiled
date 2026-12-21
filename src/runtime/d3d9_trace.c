@@ -337,6 +337,7 @@ extern int g_nfs_perf;
 void nfs_perf_pre(uint32_t fn, const uint32_t *a);
 void nfs_perf_post(uint32_t fn, int is_present);
 void nfs_perf_init(void);
+double nfs_audio_watch_secs(void);
 static uint32_t g_sb_apply[4];   /* IDirect3DStateBlock9::Apply (vtable slot 5) of the state blocks seen */
 static void note_stateblock(uint32_t sb) {
     if (sb < 0x10000u) return;
@@ -346,8 +347,34 @@ static void note_stateblock(uint32_t sb) {
         if (!g_sb_apply[k]) { g_sb_apply[k] = ap; NFS_LOG(D3D9, "state block Apply at %08X: repeated-state filter resets there", ap); return; }
     }
 }
+/* DirectSound failures: every failed call into dsound.dll (HRESULT < 0) is logged, the first 40 in full and then each
+ * new code once, with the time since start. The game never re-opens its sound, so a device that is reset under it (the
+ * output switched, its format changed, a stream's sink restarted) shows here as failures from then on: lasting silence. */
+static void ds_watch(uint32_t fn, const uint32_t *a, uint32_t ret) {
+    static uint32_t lo, hi, probe, codes[16]; static int n;
+    if (!hi) {
+        if ((probe++ & 255) != 0) return;
+        HMODULE m = GetModuleHandleA("dsound.dll");
+        if (!m) return;
+        lo = (uint32_t)(uintptr_t)m;
+        hi = lo + ((IMAGE_NT_HEADERS32 *)((char *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew))->OptionalHeader.SizeOfImage;
+        NFS_LOG(BOOT, "sound: dsound.dll at %08X: failed DirectSound calls are logged", lo);
+    }
+    if (fn < lo || fn >= hi) return;
+    static int first;
+    if (!first) { first = 1; NFS_LOG(BOOT, "sound: the game's first DirectSound call at %.1f s (it opens the default output then)", nfs_audio_watch_secs()); }
+    if ((int32_t)ret >= 0) return;
+    int k, seen = 0;
+    for (k = 0; k < 16 && codes[k]; k++) if (codes[k] == ret) { seen = 1; break; }
+    if (!seen && k < 16) codes[k] = ret;
+    if (n++ < 40 || !seen)
+        NFS_LOG(BOOT, "sound: DirectSound call dsound+%05X (this %08X) failed %08X at %.1f s (failure %d)", fn - lo, a[0], ret,
+                nfs_audio_watch_secs(), n);
+}
+
 static void post(uint32_t fn, const uint32_t *a, uint32_t ret) {
     g_last_this = a[0];
+    ds_watch(fn, a, ret);
     if (fn == g_sb_apply[0] || fn == g_sb_apply[1] || fn == g_sb_apply[2] || fn == g_sb_apply[3]) filter_invalidate();
     if (g_nfs_perf) nfs_perf_post(fn, g_dev_vt[0] && fn == g_dev_vt[D_PRESENT]);
     name_unknown(fn);

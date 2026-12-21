@@ -5,6 +5,9 @@
  * and counts it. Every 10 s (and at exit) the counts are resolved to symbols
  * with DbgHelp -- lifted functions are sub_XXXXXXXX in the PDB, so the report
  * names guest functions directly -- and written to logs/profile_<stamp>.txt.
+ * NFSU2_PROFILE_FROM=<ms>: sample only from that long after the start (skip loading, e.g. the race only).
+ * The report starts with the samples by where they fell: lifted game code (sub_*), the rest of the exe (runtime,
+ * host, generated helpers) and each DLL.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
@@ -55,21 +58,63 @@ static void report(void) {
         e[k].n++;
     }
     qsort(e, ne, sizeof *e, cmp);
+    /* by module: lifted code, the rest of the exe, each DLL */
+    entry *m = calloc(64, sizeof *m); int nm = 0;
+    HMODULE exe = GetModuleHandleA(NULL);
+    for (LONG i = 0; i < n; i++) {
+        HMODULE h = NULL; char mod[96] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)(uintptr_t)g_pc[i], &h)) {
+            if (h == exe) {
+                si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 255; DWORD64 disp = 0;
+                strcpy(mod, SymFromAddr(proc, g_pc[i], &disp, si) && !strncmp(si->Name, "sub_", 4) ? "lifted game code (sub_*)" : "exe: runtime, host, helpers");
+            } else {
+                char path[MAX_PATH]; GetModuleFileNameA(h, path, MAX_PATH);
+                const char *b = strrchr(path, '\\'); _snprintf(mod, sizeof mod - 1, "%s", b ? b + 1 : path);
+            }
+        } else strcpy(mod, "no module (generated or guest image)");
+        int k;
+        for (k = 0; k < nm; k++) if (!strcmp(m[k].name, mod)) break;
+        if (k == nm) { if (nm == 64) continue; strcpy(m[nm].name, mod); m[nm].n = 0; nm++; }
+        m[k].n++;
+    }
+    qsort(m, nm, sizeof *m, cmp);
     char path[700];
     snprintf(path, sizeof path, "%s/profile_%s.txt", nfs_log_dir(), nfs_log_stamp());
     FILE *f = fopen(path, "w");
     if (f) {
-        fprintf(f, "game-thread samples: %ld\n", n);
+        fprintf(f, "game-thread samples: %ld\nby module:\n", n);
+        for (int k = 0; k < nm && k < 20; k++) fprintf(f, "%6.2f%%  %7u  %s\n", 100.0 * m[k].n / n, m[k].n, m[k].name);
+        fprintf(f, "by function:\n");
         for (int k = 0; k < ne && k < 80; k++) fprintf(f, "%6.2f%%  %7u  %s\n", 100.0 * e[k].n / n, e[k].n, e[k].name);
+        if (getenv("NFSU2_PROFILE_LINES")) {   /* the hottest source lines (generated C: which constructs cost) */
+            entry *l = calloc(65536, sizeof *l); int nl2 = 0;
+            for (LONG i = 0; i < n; i++) {
+                IMAGEHLP_LINE64 li = { sizeof li }; DWORD d = 0; char key[96];
+                if (!SymGetLineFromAddr64(proc, g_pc[i], &d, &li)) continue;
+                const char *b = strrchr(li.FileName, '\\');
+                _snprintf(key, sizeof key - 1, "%s:%lu", b ? b + 1 : li.FileName, li.LineNumber); key[95] = 0;
+                int k;
+                for (k = 0; k < nl2; k++) if (!strcmp(l[k].name, key)) break;
+                if (k == nl2) { if (nl2 == 65536) continue; strcpy(l[nl2].name, key); l[nl2].n = 0; nl2++; }
+                l[k].n++;
+            }
+            qsort(l, nl2, sizeof *l, cmp);
+            fprintf(f, "by source line (%d lines):\n", nl2);
+            for (int k = 0; k < nl2 && k < 300; k++) fprintf(f, "%6.2f%%  %7u  %s\n", 100.0 * l[k].n / n, l[k].n, l[k].name);
+            free(l);
+        }
         fclose(f);
     }
     NFS_LOG(CPU, "profile: %ld samples, top %s %.1f%% -> %s", n, ne ? e[0].name : "-", ne ? 100.0 * e[0].n / n : 0.0, path);
-    free(e);
+    free(e); free(m);
 }
 
 static DWORD WINAPI sampler(void *p) {
     (void)p;
     timeBeginPeriod(1);
+    const char *fe = getenv("NFSU2_PROFILE_FROM");
+    if (fe) { Sleep(strtoul(fe, NULL, 10)); NFS_LOG(CPU, "profiler: sampling from now (NFSU2_PROFILE_FROM=%s)", fe); }
     DWORD last = GetTickCount();
     for (;;) {
         Sleep(1);
