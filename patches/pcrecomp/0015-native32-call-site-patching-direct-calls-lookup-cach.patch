@@ -1,0 +1,426 @@
+From bf94c9c5621328d995e5cdb75cf2f89e0287a5a9 Mon Sep 17 00:00:00 2001
+From: rivaborn <32248966+rivaborn@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:42:06 -0500
+Subject: [PATCH] native32: call-site patching, direct calls, lookup cache,
+ kept calls, lock statistics
+
+Measured on NFSU2 (race 9-12 fps to ~58 fps together with host changes):
+- Call-site patching (native32_patch_calls): a faulting `call rel32` from
+  private RWX memory (code a game generates at run time) into lifted code is
+  rewritten to a 16-byte stub (mov eax, va; jmp cb_tramp), atomically within
+  one aligned qword. Counters native32_cb_faults / native32_cb_patched,
+  native32_stub_targets().
+- Direct calls (native32_set_direct): a native target answered by a host
+  function inside the lifted model, without the bridge.
+- recomp_lookup: a 16384-entry direct-mapped cache (negative results too)
+  in front of the binary search.
+- Kept calls (native32_set_keep, NATIVE32_KEEP_FREE / _ALWAYS): the machine
+  stays held across a native call that cannot wait on a guest thread, when no
+  other thread waits for it (FREE) or always; optional slice in microseconds.
+- Lock statistics (native32_lockstat_on): held, waited, takes and hand-overs
+  per thread.
+- NATIVE32_SPIN: pauses a waiter spins before WaitOnAddress (default 64).
+- RECOMP_X87_WINDOW: the register file's x87 slots follow the window layout.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/native32/native32.c | 204 +++++++++++++++++++++++++++++++++---
+ runtime/native32/native32.h |  37 +++++++
+ 2 files changed, 226 insertions(+), 15 deletions(-)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index 6cae03d..f5794b9 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -6,6 +6,7 @@
+ #define WIN32_LEAN_AND_MEAN
+ #define _CRT_SECURE_NO_WARNINGS
+ #include <windows.h>
++#include <intrin.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include "native32.h"
+@@ -20,7 +21,9 @@
+ /* ------------------------------------------------------------ register file */
+ 
+ uint32_t  g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi, g_ebp;
++#ifndef RECOMP_X87_WINDOW   /* (with the window, recomp_types.h defines the storage and g_st is ST(0)'s address) */
+ double    g_st[8];
++#endif
+ int       g_fp_top;
+ uint16_t  g_fpu_cw = 0x027F;
+ uint16_t  g_seg_cs, g_seg_ds, g_seg_es, g_seg_fs, g_seg_gs, g_seg_ss;
+@@ -62,7 +65,7 @@ static void regs_save(regs_t* r) {
+     r->eax = g_eax; r->ecx = g_ecx; r->edx = g_edx; r->esp = g_esp;
+     r->ebx = g_ebx; r->esi = g_esi; r->edi = g_edi; r->ebp = g_ebp;
+     r->fs = g_fs_base; r->cur = g_cur_func;
+-    memcpy(r->st, g_st, sizeof g_st); r->fp_top = g_fp_top; r->fpu_cw = g_fpu_cw;
++    memcpy(r->st, g_st, 8 * sizeof(double)); r->fp_top = g_fp_top; r->fpu_cw = g_fpu_cw;
+     memcpy(r->mm, g_mm, sizeof g_mm);
+     memcpy(r->xmm, g_xmm, sizeof g_xmm); r->mxcsr = g_mxcsr;
+     r->flag_k = g_flag_k; r->flag_a = g_flag_a; r->flag_b = g_flag_b; r->flag_cf = g_flag_cf;
+@@ -72,7 +75,7 @@ static void regs_load(const regs_t* r) {
+     g_eax = r->eax; g_ecx = r->ecx; g_edx = r->edx; g_esp = r->esp;
+     g_ebx = r->ebx; g_esi = r->esi; g_edi = r->edi; g_ebp = r->ebp;
+     g_fs_base = r->fs; g_cur_func = r->cur;
+-    memcpy(g_st, r->st, sizeof g_st); g_fp_top = r->fp_top; g_fpu_cw = r->fpu_cw;
++    memcpy(g_st, r->st, 8 * sizeof(double)); g_fp_top = r->fp_top; g_fpu_cw = r->fpu_cw;
+     memcpy(g_mm, r->mm, sizeof g_mm);
+     memcpy(g_xmm, r->xmm, sizeof g_xmm); g_mxcsr = r->mxcsr;
+     g_flag_k = r->flag_k; g_flag_a = r->flag_a; g_flag_b = r->flag_b; g_flag_cf = r->flag_cf;
+@@ -92,21 +95,54 @@ static void regs_load(const regs_t* r) {
+ static volatile LONG g_tk_next, g_tk_serving;
+ static volatile DWORD g_tk_owner;
+ static int g_tk_depth;
++
++int native32_lockstat_on;
++native32_lockstat_t native32_lockstat[NATIVE32_LOCKSTAT_MAX];
++static __declspec(thread) int t_lockstat_slot = -1;
++static uint64_t g_tk_taken_at;
++static native32_lockstat_t* lockstat_slot(DWORD me) {
++    if (t_lockstat_slot < 0) {
++        for (int i = 0; i < NATIVE32_LOCKSTAT_MAX; i++)
++            if (!native32_lockstat[i].tid &&
++                !InterlockedCompareExchange((volatile LONG*)&native32_lockstat[i].tid, (LONG)me, 0)) {
++                t_lockstat_slot = i;
++                break;
++            }
++        if (t_lockstat_slot < 0) t_lockstat_slot = NATIVE32_LOCKSTAT_MAX - 1;   /* (the rest share the last) */
++    }
++    return &native32_lockstat[t_lockstat_slot];
++}
++
++/* Pauses a waiter spins before it sleeps on the address (NATIVE32_SPIN=n, read at init). A thread woken from
++ * WaitOnAddress pays the scheduler's wake-up on every hand-over; a spinning one takes the machine at once. */
++static int g_lock_spin = 64;
+ static void mach_lock(void) {
+     DWORD me = GetCurrentThreadId();
+     if (g_tk_owner == me) { g_tk_depth++; return; }
++    uint64_t t0 = native32_lockstat_on ? __rdtsc() : 0;
+     LONG t = InterlockedIncrement(&g_tk_next) - 1;
+     for (int spin = 0; g_tk_serving != t; spin++) {
+         LONG cur = g_tk_serving;
+         if (cur == t) break;
+-        if (spin < 64) YieldProcessor();
++        if (spin < g_lock_spin) YieldProcessor();
+         else WaitOnAddress(&g_tk_serving, &cur, sizeof cur, 1);
+     }
+     g_tk_owner = me;
+     g_tk_depth = 1;
++    g_tk_taken_at = __rdtsc();
++    if (t0) {
++        native32_lockstat_t* s = lockstat_slot(me);
++        s->waited += g_tk_taken_at - t0;
++        s->takes++;
++    }
+ }
+ static void mach_unlock(void) {
+     if (--g_tk_depth) return;
++    if (native32_lockstat_on) {
++        native32_lockstat_t* s = lockstat_slot(g_tk_owner);
++        s->held += __rdtsc() - g_tk_taken_at;
++        if (g_tk_next - g_tk_serving > 1) s->handovers++;
++    }
+     g_tk_owner = 0;
+     InterlockedIncrement(&g_tk_serving);
+     WakeByAddressAll((void*)&g_tk_serving);
+@@ -240,7 +276,7 @@ uint32_t native32_export(uint32_t base, const char* name) {
+ /* ---------------------------------------------------------------- names */
+ 
+ #define MAX_NAMES 4096
+-static struct { uint32_t va; char name[60]; } g_names[MAX_NAMES];
++static struct { uint32_t va; char name[59]; uint8_t keep; } g_names[MAX_NAMES];
+ static int g_name_n;
+ 
+ /* Open-addressed index over g_names: native32_name runs on every bridge
+@@ -249,19 +285,25 @@ static int g_name_n;
+ #define NAME_HASH 16384
+ static int16_t g_name_idx[NAME_HASH];   /* 0 = empty, else index + 1 */
+ static uint32_t name_slot(uint32_t va) { return (va * 2654435761u) >> 18; }
+-const char* native32_name(uint32_t va) {
++static int name_index(uint32_t va) {
+     for (uint32_t h = name_slot(va), n = 0; n < NAME_HASH; h = (h + 1) & (NAME_HASH - 1), n++) {
+         int i = g_name_idx[h];
+-        if (!i) return NULL;
+-        if (g_names[i - 1].va == va) return g_names[i - 1].name;
++        if (!i) return -1;
++        if (g_names[i - 1].va == va) return i - 1;
+     }
+-    return NULL;
++    return -1;
++}
++const char* native32_name(uint32_t va) {
++    int i = name_index(va);
++    return i < 0 ? NULL : g_names[i].name;
+ }
+ 
+ void native32_add_name(uint32_t va, const char* dll, const char* fn);
+ static void add_name(uint32_t va, const char* dll, const char* fn) { native32_add_name(va, dll, fn); }
+ void native32_add_name(uint32_t va, const char* dll, const char* fn) {
+-    if (g_name_n < MAX_NAMES && !native32_name(va)) {
++    int had = name_index(va);   /* (a kept call marked before its import was bound gets its real name) */
++    if (had >= 0 && !strcmp(g_names[had].name, "?!(kept)")) _snprintf(g_names[had].name, sizeof g_names[0].name - 1, "%s!%s", dll, fn);
++    if (g_name_n < MAX_NAMES && had < 0) {
+         _snprintf(g_names[g_name_n].name, sizeof g_names[0].name - 1, "%s!%s", dll, fn);
+         g_names[g_name_n].va = va;
+         uint32_t h = name_slot(va);
+@@ -271,6 +313,16 @@ void native32_add_name(uint32_t va, const char* dll, const char* fn) {
+     }
+ }
+ 
++int native32_keep_on;
++static uint64_t g_keep_slice;   /* TSC ticks */
++static double g_tsc_per_us;
++void native32_set_keep(uint32_t va, int keep) {
++    if (!native32_name(va)) native32_add_name(va, "?", "(kept)");
++    int i = name_index(va);
++    if (i >= 0) g_names[i].keep = (uint8_t)keep;
++}
++void native32_set_keep_slice_us(unsigned us) { g_keep_slice = (uint64_t)(us * g_tsc_per_us); }
++
+ /* ------------------------------------------------------- guest -> Windows */
+ 
+ static uint32_t g_native_target;
+@@ -312,12 +364,20 @@ static void native_bridge(void) {
+     /* The host may rewrite the guest's argument slots before the call (e.g.
+      * presentation parameters behind a pointer), still holding the machine. */
+     if (native32_pre_hook) native32_pre_hook(fn, src);
+-    g_cur_import = native32_name(fn);
++    int ni = name_index(fn);
++    g_cur_import = ni < 0 ? NULL : g_names[ni].name;
++    /* A kept call runs with the machine held: no hand-over, no register save
++     * and load. Only for calls that cannot wait on another guest thread
++     * (native32_set_keep), and only inside the holder's slice when another
++     * thread is waiting for the machine. */
++    int kf = ni >= 0 ? g_names[ni].keep : 0;
++    int keep = native32_keep_on && kf && g_tk_depth == 1 &&
++               (kf == NATIVE32_KEEP_ALWAYS || g_tk_next - g_tk_serving <= 1 || __rdtsc() - g_tk_taken_at < g_keep_slice);
+     native32_call_rec_t* rec = &g_native_ring[g_native_ring_idx++ & (NATIVE32_RING - 1)];
+     rec->target = fn; rec->from = g_cur_func; rec->tid = GetCurrentThreadId();
+     rec->a0 = src[0]; rec->a1 = src[1]; rec->a2 = src[2]; rec->ret = 0xFFFFFFFFu; rec->done = 0;
+     if (!g_cur_import) g_cur_import = "(native)";
+-    mach_leave();
++    if (!keep) mach_leave();
+     SetLastError(guest_error);
+     /* The locals are reached through whatever base register the compiler
+      * chose, and the asm must leave it alone. MSVC uses ebp; clang-cl uses
+@@ -363,7 +423,7 @@ static void native_bridge(void) {
+      * value has to survive both ways across the bridge, into GetLastError
+      * itself and back out of FindNextFileA. */
+     DWORD last_error = GetLastError();
+-    mach_enter();
++    if (!keep) mach_enter();
+     if (st_ret) fp_push_impl(g_st, &g_fp_top, r_st);
+     g_cur_import = saved_import;
+     g_eax = r_eax;
+@@ -375,7 +435,7 @@ static void native_bridge(void) {
+     SetLastError(last_error);
+ }
+ 
+-recomp_func_t recomp_lookup(uint32_t va) {
++static recomp_func_t lookup_search(uint32_t va) {
+     uint32_t lo = 0, hi = recomp_dispatch_count;
+     while (lo < hi) {
+         uint32_t mid = lo + (hi - lo) / 2, m = recomp_dispatch_table[mid].address;
+@@ -385,6 +445,39 @@ recomp_func_t recomp_lookup(uint32_t va) {
+     return NULL;
+ }
+ 
++/* A direct-mapped cache in front of the binary search, misses included (every
++ * native COM call is an indirect call that searched the whole table and
++ * missed before reaching recomp_lookup_import). recomp_lookup is called by
++ * lifted code, which holds the machine, so the cache needs no lock of its
++ * own; the callers that run without the machine (the VEH, cb_run) search. */
++#define LOOKUP_CACHE 16384
++static struct { uint32_t va; recomp_func_t f; } g_lookup_cache[LOOKUP_CACHE];
++
++/* Direct calls (native32_set_direct): a native address the host answers with a
++ * function in the lifted model, as a shim -- no bridge. */
++#define DIRECT_MAX 256
++static struct { uint32_t va; recomp_func_t f; } g_direct[DIRECT_MAX];
++static int g_direct_n;
++void native32_set_direct(uint32_t va, recomp_func_t f) {
++    int i;
++    for (i = 0; i < g_direct_n; i++) if (g_direct[i].va == va) break;
++    if (i == g_direct_n) { if (g_direct_n == DIRECT_MAX) return; g_direct_n++; }
++    g_direct[i].va = va;
++    g_direct[i].f = f;
++    uint32_t h = (va * 2654435761u) >> 18;
++    if (g_lookup_cache[h].va == va) g_lookup_cache[h].va = 0;   /* (looked up before: look again) */
++}
++
++recomp_func_t recomp_lookup(uint32_t va) {
++    uint32_t h = (va * 2654435761u) >> 18;
++    if (g_lookup_cache[h].va == va && va) return g_lookup_cache[h].f;
++    recomp_func_t f = lookup_search(va);
++    for (int i = 0; !f && i < g_direct_n; i++) if (g_direct[i].va == va) f = g_direct[i].f;
++    g_lookup_cache[h].f = f;
++    g_lookup_cache[h].va = va;
++    return f;
++}
++
+ /* Anything that is neither a shim nor inside a guest module is native: an
+  * import, a GetProcAddress result, a COM method. */
+ recomp_func_t recomp_lookup_import(uint32_t va) {
+@@ -491,7 +584,7 @@ int native32_bind(uint32_t base, native32_shim_t* shims, int nshims) {
+  * caller's [ret][args...]. Returns eax in the low half and the bytes the
+  * callee popped in the high half, for cb_tramp's variable `ret n`. */
+ static uint64_t __cdecl cb_run(uint32_t va, uint32_t* sp, uint32_t ecx) {
+-    recomp_func_t f = IS_SHIM_VA(va) ? recomp_lookup_import(va) : recomp_lookup(va);
++    recomp_func_t f = IS_SHIM_VA(va) ? recomp_lookup_import(va) : lookup_search(va);
+     if (native32_trace_callbacks)
+         fprintf(stderr, "[callback] sub_%08X (%08X %08X %08X %08X)\n", va, sp[1], sp[2], sp[3], sp[4]);
+     mach_enter();
+@@ -529,12 +622,84 @@ static __declspec(naked) void cb_tramp(void) {
+     }
+ }
+ 
++/* Call-site patching (native32_patch_calls). Code a guest writes at run time
++ * and runs natively (NFS Underground 2's generated sound mixer) calls lifted
++ * functions with `call rel32`; every such call faulted on the non-executable
++ * guest page and came here, an exception round trip per call (several
++ * microseconds under WOW64, thousands of times a frame). The first fault from
++ * a call site in private writable memory re-points the call at a stub that
++ * enters cb_tramp the way the VEH would -- `mov eax, va; jmp cb_tramp`, the
++ * stack as it is at the fault -- so later calls skip the exception. The rel32
++ * is written with one locked 8-byte compare-exchange, only when it lies inside
++ * one aligned qword (another thread may be running that code); otherwise the
++ * site keeps faulting as before. Image memory (DLLs, the guest) is never
++ * patched. */
++int native32_patch_calls;
++volatile LONG native32_cb_faults, native32_cb_patched;
++#define STUB_MAX 4096
++static uint8_t* g_stub_pool;
++static int g_stub_n;
++static struct { uint32_t va; uint8_t* stub; } g_stub_map[STUB_MAX * 2];
++static SRWLOCK g_stub_lock = SRWLOCK_INIT;
++static void cb_tramp(void);
++
++static uint8_t* stub_for(uint32_t va) {
++    uint8_t* s = NULL;
++    AcquireSRWLockExclusive(&g_stub_lock);
++    if (!g_stub_pool) g_stub_pool = (uint8_t*)VirtualAlloc(NULL, STUB_MAX * 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
++    uint32_t h = (va * 2654435761u) >> 19;
++    for (int k = 0; g_stub_pool && k < STUB_MAX * 2; k++, h = (h + 1) & (STUB_MAX * 2 - 1)) {
++        if (g_stub_map[h].va == va) { s = g_stub_map[h].stub; break; }
++        if (!g_stub_map[h].va) {
++            if (g_stub_n == STUB_MAX) break;
++            s = g_stub_pool + 16 * g_stub_n++;
++            s[0] = 0xB8; memcpy(s + 1, &va, 4);                                     /* mov eax, va    */
++            int32_t rel = (int32_t)((uint32_t)(uintptr_t)cb_tramp - ((uint32_t)(uintptr_t)s + 10));
++            s[5] = 0xE9; memcpy(s + 6, &rel, 4);                                    /* jmp cb_tramp   */
++            FlushInstructionCache(GetCurrentProcess(), s, 16);
++            g_stub_map[h].stub = s;
++            g_stub_map[h].va = va;
++            break;
++        }
++    }
++    ReleaseSRWLockExclusive(&g_stub_lock);
++    return s;
++}
++
++int native32_stub_targets(uint32_t* out, int max) {
++    int n = 0;
++    for (int i = 0; i < STUB_MAX * 2 && n < max; i++) if (g_stub_map[i].va) out[n++] = g_stub_map[i].va;
++    return n;
++}
++
++static void patch_call_site(uint32_t esp, uint32_t pc) {
++    MEMORY_BASIC_INFORMATION mbi;
++    uint32_t ret = *(uint32_t*)(uintptr_t)esp, site = ret - 5;
++    if (!VirtualQuery((void*)(uintptr_t)site, &mbi, sizeof mbi) || mbi.Type != MEM_PRIVATE ||
++        mbi.Protect != PAGE_EXECUTE_READWRITE || site < (uint32_t)(uintptr_t)mbi.BaseAddress)
++        return;
++    if (*(uint8_t*)(uintptr_t)site != 0xE8 || ret + *(int32_t*)(uintptr_t)(site + 1) != pc) return;
++    uint32_t at = site + 1, q = at & ~7u;
++    if (at - q > 4) return;                          /* (the rel32 crosses a qword) */
++    uint8_t* s = stub_for(pc);
++    if (!s) return;
++    LONG64 old = *(volatile LONG64*)(uintptr_t)q, neu = old;
++    int32_t rel = (int32_t)((uint32_t)(uintptr_t)s - ret);
++    memcpy((uint8_t*)&neu + (at - q), &rel, 4);
++    if (InterlockedCompareExchange64((volatile LONG64*)(uintptr_t)q, neu, old) == old) {
++        FlushInstructionCache(GetCurrentProcess(), (void*)(uintptr_t)site, 5);
++        InterlockedIncrement(&native32_cb_patched);
++    }
++}
++
+ static LONG CALLBACK native32_veh(EXCEPTION_POINTERS* ep) {
+     EXCEPTION_RECORD* er = ep->ExceptionRecord;
+     uint32_t pc = (uint32_t)(uintptr_t)er->ExceptionAddress;
+     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->ExceptionInformation[0] == 8 &&
+         (native32_in_guest(pc) || IS_SHIM_VA(pc))) {
+-        if (recomp_lookup(pc) || IS_SHIM_VA(pc)) {
++        if (lookup_search(pc) || IS_SHIM_VA(pc)) {
++            InterlockedIncrement(&native32_cb_faults);
++            if (native32_patch_calls) patch_call_site(ep->ContextRecord->Esp, pc);
+             ep->ContextRecord->Eax = pc;
+             ep->ContextRecord->Eip = (DWORD)(uintptr_t)cb_tramp;
+             return EXCEPTION_CONTINUE_EXECUTION;
+@@ -548,6 +713,15 @@ static LONG CALLBACK native32_veh(EXCEPTION_POINTERS* ep) {
+ 
+ void native32_init(void) {
+     recomp_yield_hook = native32_yield;
++    {   const char *e = getenv("NATIVE32_SPIN"); if (e && *e) g_lock_spin = atoi(e); }
++    {   /* TSC ticks a microsecond, for the kept calls' slice (2 ms of spinning) */
++        LARGE_INTEGER f, a, b;
++        QueryPerformanceFrequency(&f);
++        QueryPerformanceCounter(&a);
++        uint64_t r = __rdtsc();
++        do QueryPerformanceCounter(&b); while (b.QuadPart - a.QuadPart < f.QuadPart / 500);
++        g_tsc_per_us = (double)(__rdtsc() - r) * f.QuadPart / 1e6 / (double)(b.QuadPart - a.QuadPart);
++    }
+     g_mach_tls = TlsAlloc();
+     g_shim_page = (uint32_t)(uintptr_t)VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+     AddVectoredExceptionHandler(1, native32_veh);
+diff --git a/runtime/native32/native32.h b/runtime/native32/native32.h
+index 39ec227..a5d9d0b 100644
+--- a/runtime/native32/native32.h
++++ b/runtime/native32/native32.h
+@@ -98,6 +98,43 @@ typedef struct { uint32_t target, from, tid, a0, a1, a2, ret, done; } native32_c
+ extern native32_call_rec_t g_native_ring[NATIVE32_RING];
+ extern volatile uint32_t   g_native_ring_idx;
+ 
++/* Machine-lock statistics, for profiling (off unless native32_lockstat_on):
++ * per thread, the TSC ticks it held the machine and waited for it, how often
++ * it took it, and how often its release handed the machine to a waiter.
++ * Counters only grow; a reader takes differences. Racy reads are fine. */
++#define NATIVE32_LOCKSTAT_MAX 32
++typedef struct { volatile uint32_t tid; uint64_t held, waited, takes, handovers; } native32_lockstat_t;
++extern int native32_lockstat_on;
++extern native32_lockstat_t native32_lockstat[NATIVE32_LOCKSTAT_MAX];
++
++/* Re-point `call rel32` sites in private RWX memory (code the guest made at
++ * run time) at a stub on their first fault, so later calls into lifted code
++ * skip the exception (native32.c, "Call-site patching"). Off unless set.
++ * The counters: callbacks that arrived by fault, and call sites patched. */
++extern int native32_patch_calls;
++extern volatile long native32_cb_faults, native32_cb_patched;
++int native32_stub_targets(uint32_t* out, int max);   /* the lifted functions patched sites call */
++
++/* Kept calls (native32_keep_on): the bridge keeps the machine across a call
++ * to va instead of handing it over -- no lock round trip, no register save
++ * and load. Only for functions that never wait on another guest thread.
++ * NATIVE32_KEEP_FREE: kept while no other thread waits for the machine (or
++ * within the holder's slice, native32_set_keep_slice_us, default 0).
++ * NATIVE32_KEEP_ALWAYS: kept regardless -- for native code that calls back
++ * into lifted code many times (the callbacks then nest inside one claim). */
++#define NATIVE32_KEEP_FREE   1
++#define NATIVE32_KEEP_ALWAYS 2
++extern int native32_keep_on;
++void native32_set_keep(uint32_t va, int keep);
++void native32_set_keep_slice_us(unsigned us);
++
++/* Direct calls: lifted code's indirect calls to the native address va run fn
++ * instead, a function in the lifted model (reads its arguments from g_esp,
++ * pops them, sets g_eax), with the machine held -- no bridge. Only for native
++ * functions that never wait on another guest thread. Call with the machine
++ * held. */
++void native32_set_direct(uint32_t va, recomp_func_t fn);
++
+ /* Print the last indirect calls, newest first. */
+ void native32_dump_icalls(int n);
+ 
+-- 
+2.56.1.windows.2
+

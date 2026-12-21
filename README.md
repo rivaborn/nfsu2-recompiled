@@ -258,9 +258,30 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
 Off switches for diagnosis: `NFSU2_SDL_PAD=0` (DirectInput only), `NFSU2_OVERLAY=0` (no frame rate or menu),
 `NFSU2_PRESENT_HOOK=0` (Present not hooked at all), `NFSU2_AUDIO_FOCUS=0` (sound buffers left without
 DSBCAPS_GLOBALFOCUS). Tests: `NFSU2_MENU_OPEN=<frames>` / `NFSU2_MENU_CLOSE=<frames>` / `NFSU2_MENU_SHOT=<file.bmp>`,
-`NFSU2_START_SHOT=<file.bmp>`, `NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`,
+`NFSU2_START_SHOT=<file.bmp>` (frame 30), `NFSU2_START_RESIZE=<frame>` (the start screen acts as if the display
+became half its size then), `NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`,
 `NFSU2_PAD_INJECT=<button>@<ms>`, `NFSU2_TAP=<appdata>@<ms>,...` (up to 64), `NFSU2_TEST_START_BEHIND=1` (the game's
 window opens behind, as when another app takes the focus while it loads).
+
+**Speed** (details and measurements: [docs/PERFORMANCE_2026_12_21.md](docs/PERFORMANCE_2026_12_21.md)). Each speed-up
+has an off switch for A/B runs:
+
+| Switch                  | Default | What it does                                                                                |
+| ----------------------- | ------- | ------------------------------------------------------------------------------------------- |
+| `NFSU2_CALL_PATCH=0`    | on      | the sound mixer's calls into lifted code are patched to stubs instead of faulting each time |
+| `NFSU2_MIXER_NATIVE=0`  | on      | the mixer's helpers (0x71F000-0x722000) run as the original code for native callers         |
+| `NFSU2_D3D_DIRECT=0`    | on      | hot device methods, AddRef and Release are called directly, without the bridge              |
+| `NFSU2_D3D_FILTER=0`    | on      | a state call that sets the value already set is not sent again                              |
+| `NFSU2_KEEP=0`          | on      | the machine stays held across short Direct3D and clock calls when no other thread waits     |
+| `NFSU2_KEEP_SLICE_US=n` | 0       | keep it held for up to n µs even when another thread waits (measured slower)                |
+| `NFSU2_KEEP_MIXER=1`    | off     | keep it held across the whole generated mixer (measured slower)                             |
+| `NATIVE32_SPIN=n`       | 64      | pauses a thread spins for the machine before it sleeps (4000: no gain)                      |
+
+Build options: `NFS_GEN_OPT` (`/O2`), `NFS_EXTRA_DEFS` (the release build uses
+`RECOMP_X87_WINDOW;RECOMP_LOCAL_REGS;RECOMP_MEM_QUAL=`), `NFS_NATIVE_RANGE_AID` (off: `NFSU2_NATIVE_RANGE` then
+does nothing). Measuring: `NFSU2_PERF=1` logs every 5 s (`NFSU2_PERF_SEC`) the frame times (median, p95, p99), the
+native calls by thread, the render thread's waits, the machine lock, threads' CPU and memory; `NFSU2_PERF=2` only the
+frame times (the full aid costs a few per cent itself). `D3D_TRACE=1` adds the Direct3D usage report.
 
 The game opening behind another window crashed it while loading the music (sub_0045A4E0 reading 0xBE): its sound
 library hands DirectSound `GetForegroundWindow()` instead of its own window, DirectSound refuses the priority level for

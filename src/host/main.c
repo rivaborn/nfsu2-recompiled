@@ -213,6 +213,9 @@ int main(int argc, char **argv) {
 
     /* 3. Machine, image, imports */
     native32_init();
+    /* The sound mixer the game generates at run time calls lifted code thousands of times a frame; patched call
+     * sites skip an exception round trip each (native32.c, "Call-site patching"). NFSU2_CALL_PATCH=0: off. */
+    { const char *e = getenv("NFSU2_CALL_PATCH"); native32_patch_calls = !(e && *e == '0'); }
     nfs_install_crash_handler();
     nfs_d3d9_trace_init();
     /* image_loader commits the image into the reservation the launcher made */
@@ -249,6 +252,7 @@ int main(int argc, char **argv) {
     uint32_t entry = NFS_GUEST_BASE + nt->OptionalHeader.AddressOfEntryPoint;
     g_native = getenv("NFSU2_NATIVE") && *getenv("NFSU2_NATIVE") == '1';
     { extern void nfs_native_range_init(void); nfs_native_range_init(); }
+    { extern void nfs_mixer_native_init(void); if (!g_native) nfs_mixer_native_init(); }
     if (g_native) {
         make_guest_code_executable();
         NFS_LOG(BOOT, "NFSU2_NATIVE=1: running the ORIGINAL x86 code natively (oracle mode)");

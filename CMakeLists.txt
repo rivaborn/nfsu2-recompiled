@@ -8,7 +8,7 @@ endif()
 
 set(PCRECOMP "${CMAKE_SOURCE_DIR}/../pcrecomp" CACHE PATH "pcrecomp checkout (with patches/pcrecomp applied)")
 set(GEN_DIR "${CMAKE_SOURCE_DIR}/src/recomp/gen")
-set(NFS_GEN_OPT "/O1" CACHE STRING "optimisation for the generated C")
+set(NFS_GEN_OPT "/O2" CACHE STRING "optimisation for the generated C (/O2: +17% race fps over /O1, measured 2026-12-21)")
 set(NFS_GEN_HEAVY_OPT "/O1" CACHE STRING "optimisation for the very large generated TUs")
 set(NFS_GEN_HEAVY_LINES 300000 CACHE STRING "a generated TU with more lines than this is 'heavy'")
 
@@ -18,7 +18,17 @@ if(NOT GEN_SOURCES)
 endif()
 
 set(RT "${PCRECOMP}/runtime")
-set(COMMON_DEFS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL RECOMP_NATIVE_RANGE _CRT_SECURE_NO_WARNINGS)
+# The x87 stack as a sliding window (+23% race fps), the guest registers in locals and guest memory not volatile
+# (+12%; MSVC does no type-based alias analysis, and the Android build has used both since its difftest validation).
+# Measured 2026-12-21, docs/PERFORMANCE_2026_12_21.md. Every unit must agree on RECOMP_X87_WINDOW.
+set(NFS_EXTRA_DEFS "RECOMP_X87_WINDOW;RECOMP_LOCAL_REGS;RECOMP_MEM_QUAL=" CACHE STRING "extra compile definitions for generated code and runtime")
+# NFS_NATIVE_RANGE_AID: every lifted function checks at entry whether NFSU2_NATIVE_RANGE sends it to the original
+# machine code (a bisection aid, docs/HYBRID.md). The check costs on each of the frame's calls: off unless asked for.
+option(NFS_NATIVE_RANGE_AID "lifted functions honour NFSU2_NATIVE_RANGE (bisection aid; costs a check per call)" OFF)
+set(COMMON_DEFS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL _CRT_SECURE_NO_WARNINGS ${NFS_EXTRA_DEFS})
+if(NFS_NATIVE_RANGE_AID)
+  list(APPEND COMMON_DEFS RECOMP_NATIVE_RANGE)
+endif()
 set(COMMON_INC "${RT}/recomp32" "${RT}/native32" "${RT}/hybrid" "${CMAKE_SOURCE_DIR}/src/runtime"
                "${CMAKE_SOURCE_DIR}/src/platform" "${GEN_DIR}")
 
@@ -45,6 +55,7 @@ add_executable(NFSU2-Recompiled
   src/runtime/overrides.c src/runtime/widescreen.c
   src/runtime/widescreen.c
   src/runtime/d3d9_trace.c
+  src/runtime/perf.c
   src/runtime/dinput_trace.c
   src/runtime/native_range.c
   src/runtime/stream.c

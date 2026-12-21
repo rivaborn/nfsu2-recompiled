@@ -60,3 +60,24 @@ void nfs_native_range_init(void) {
     VirtualProtect((void *)(uintptr_t)g_native_lo, g_native_hi - g_native_lo, PAGE_EXECUTE_READWRITE, &old);
     NFS_LOG(BOOT, "NFSU2_NATIVE_RANGE: guest code 0x%08X-0x%08X runs as the ORIGINAL machine code", g_native_lo, g_native_hi);
 }
+
+/* The sound library's mixer helpers, run as the original code when NATIVE code calls them.
+ *
+ * NFSU2's sound library writes its mixer as machine code at run time (private RWX memory) and that code calls 23
+ * small helpers at 0x71FEEF-0x720FF8 (sample conversion, filters, envelopes; they call 0x71FEA4, 0x720C5A, and,
+ * outside this range, 0x7248xx-0x7254CF, 0x7350E0-0x7357A0 and the kernels in the tables at 0x817F90). Lifted, every
+ * call was a fault and a claim of the machine: ~4,000 claims and ~2,500 hand-overs of the machine a race frame, the
+ * sound thread waiting a third of the time for it, the render thread blocked on the sound lock meanwhile.
+ *
+ * Making 0x71F000-0x722000 executable lets the generated mixer call them as the original code, on its own thread
+ * and stack, in parallel with the game's lifted threads -- as the original game ran on a multi-core CPU. Only native
+ * callers are affected: lifted callers still call the lifted bodies (g_native_lo/hi are not touched), and a call
+ * from these pages to a function outside them faults into the lifted body as before. Every function body that
+ * starts in the range ends inside it (checked against the lifted code). NFSU2_MIXER_NATIVE=0: off. */
+void nfs_mixer_native_init(void) {
+    const char *e = getenv("NFSU2_MIXER_NATIVE");
+    if (e && *e == '0') { NFS_LOG(BOOT, "sound mixer helpers: lifted (NFSU2_MIXER_NATIVE=0)"); return; }
+    DWORD old;
+    if (VirtualProtect((void *)(uintptr_t)0x0071F000u, 0x3000, PAGE_EXECUTE_READWRITE, &old))
+        NFS_LOG(BOOT, "sound mixer helpers 0x71F000-0x722000: the original code for the generated mixer's calls");
+}
