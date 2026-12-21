@@ -194,6 +194,32 @@ scripts/build.sh
 scripts/run.sh [--fullscreen]
 ```
 
+### Windows: launchers, saves and Stream to TV
+
+`scripts/deploy_windows.ps1 -Dest C:\Games\NFSU2 -GameRoot "<installed game>"` copies the build and the launchers
+in `launchers/` to a games folder (the exe in `build\`, the installed game's folder in `game.path`):
+
+| Launcher                                 | What it does                                                                                   |
+| ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `Play NFSU2 Recomp.bat`                  | syncs the save, plays in a window (`NFSU2_ARGS=--fullscreen` for full screen), pushes the save |
+| `Stream NFSU2 to TV.bat`                 | the same, on the TV through MyScreen (Sunshine + Moonlight)                                    |
+| `Stream NFSU2 to TV (blank this PC).bat` | the same, with this PC's screens blacked out while the game is on the TV                       |
+
+- **No disc check.** The game's start-up check (`sub_005C0D30`) showed a modal "Please insert Disc 2" and stopped
+  before the first frame when the disc was not in a drive. The host sets the game's own switch at `0x79DC60`, which
+  every use of it reads as "disc present". `NFSU2_DISC_CHECK=1` keeps the check.
+- **Saves.** `--save-dir DIR` (or `NFSU2_SAVE_DIR`) answers the game's `SHGetFolderPathA` for Local and Roaming
+  AppData with `DIR`, so the profiles live in `DIR\NFS Underground 2\` instead of `%LOCALAPPDATA%`. The launchers
+  use `build\save\save_0` and sync it with the saves repository's store (app `nfsu2`) before and after the game.
+- **Stream to TV.** `--tv` (or `LARECOMP_STREAM=1`) asks MyScreen's local API (`third_party/myscreen/myscreen.h`)
+  to stream the main display, and waits up to 50 s for the TV before the game starts. The window is then borderless
+  over the main display (MyScreen's Stream layout makes the virtual display the main one), the game keeps running and
+  keeps the controller while another app has the focus, and the pointer is hidden over it. Quitting ends a stream the
+  game started; one already on is left on. `LARECOMP_STREAM_BLANK=1` blanks the PC's screens,
+  `LARECOMP_HIDE_CURSOR=0` keeps the pointer, `LARECOMP_BACKGROUND_PAD=0` gives controllers back to the focused app.
+  The game keeps its own resolution, stretched to the display: choose a 16:9 one for a TV. Code: `src/runtime/stream.c`
+  (ported from nxrecomp's `runtime/stream.c`, without its HDR check: the game renders SDR through Direct3D 9).
+
 ---
 
 ## Android Port

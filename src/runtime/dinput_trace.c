@@ -182,6 +182,44 @@ static HRESULT __stdcall hk_getdata(void *dev, DWORD cb, void *od, DWORD *cnt, D
     }
     return hr;
 }
+/* ---- SetCooperativeLevel vtable hook: the controller stays with the game ----
+ * A device acquired DISCL_FOREGROUND stops reporting when the game's window
+ * loses the focus. While streaming to the TV the player may work in another
+ * app on the PC monitor, and the controller must keep driving the game (the
+ * game template's rule 12), so game controllers (every device that is not a
+ * keyboard or a mouse) are switched to DISCL_BACKGROUND. Keyboard and mouse
+ * stay foreground: they go to the focused app. Also with NFSU2_BACKGROUND=1;
+ * LARECOMP_BACKGROUND_PAD=0 turns it off. If dinput8 refuses the background
+ * level, the game's own request is made instead. */
+#define DISCL_FOREGROUND_ 0x4u
+#define DISCL_BACKGROUND_ 0x8u
+typedef HRESULT (__stdcall *setcoop_t)(void *, HWND, DWORD);
+typedef HRESULT (__stdcall *getcaps_t)(void *, void *);
+static setcoop_t g_orig_setcoop;
+static getcaps_t g_getcaps;
+static int background_pad_wanted(void) {
+    const char *off = getenv("LARECOMP_BACKGROUND_PAD"), *bg = getenv("NFSU2_BACKGROUND");
+    extern int nfs_stream_wanted(void);
+    if (off && *off == '0') return 0;
+    return nfs_stream_wanted() || (bg && *bg == '1');
+}
+static HRESULT __stdcall hk_setcoop(void *dev, HWND hwnd, DWORD flags) {
+    if ((flags & DISCL_FOREGROUND_) && g_getcaps && background_pad_wanted()) {
+        uint32_t caps[11] = { sizeof caps };            /* DIDEVCAPS: dwSize, dwFlags, dwDevType, ... */
+        if (g_getcaps(dev, caps) == 0) {
+            uint32_t type = caps[2] & 0xFF;
+            if (type != 0x12 /* DI8DEVTYPE_MOUSE */ && type != 0x13 /* DI8DEVTYPE_KEYBOARD */) {
+                DWORD bg = (flags & ~DISCL_FOREGROUND_) | DISCL_BACKGROUND_;
+                HRESULT hr = g_orig_setcoop(dev, hwnd, bg);
+                NFS_LOG(WIN32, "dinput: controller (type 0x%02X) SetCooperativeLevel 0x%lX -> 0x%lX (background): %08lX",
+                        type, (unsigned long)flags, (unsigned long)bg, (unsigned long)hr);
+                if (hr == 0) return hr;
+            }
+        }
+    }
+    return g_orig_setcoop(dev, hwnd, flags);
+}
+
 void nfs_dinput_hook(uint32_t di8) {
     static const GUID kbd = { 0x6F1D2B61, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
     typedef HRESULT (__stdcall *createdev_t)(void *, const GUID *, void **, void *);
@@ -196,6 +234,11 @@ void nfs_dinput_hook(uint32_t di8) {
     g_orig_getdata = (getdata_t)(uintptr_t)dvt[10];
     dvt[10] = (uint32_t)(uintptr_t)hk_getdata;
     VirtualProtect(&dvt[10], 4, old, &old);
+    VirtualProtect(&dvt[13], 4, PAGE_EXECUTE_READWRITE, &old);
+    g_getcaps = (getcaps_t)(uintptr_t)dvt[3];
+    g_orig_setcoop = (setcoop_t)(uintptr_t)dvt[13];
+    dvt[13] = (uint32_t)(uintptr_t)hk_setcoop;
+    VirtualProtect(&dvt[13], 4, old, &old);
     ((ULONG (__stdcall *)(void *))(uintptr_t)dvt[2])(dev);     /* Release */
     NFS_LOG(WIN32, "dinput: GetDeviceData hooked (vtable %08X)", (uint32_t)(uintptr_t)dvt);
 }

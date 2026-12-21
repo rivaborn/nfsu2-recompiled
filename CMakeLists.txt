@@ -47,6 +47,7 @@ add_executable(NFSU2-Recompiled
   src/runtime/d3d9_trace.c
   src/runtime/dinput_trace.c
   src/runtime/native_range.c
+  src/runtime/stream.c
   ${RT}/hybrid/hybrid.c
   src/shims/win32_shims.c
   src/platform/nfs_log.c
@@ -63,7 +64,7 @@ elseif(NOT NFSU2_EXE_BUILD STREQUAL "")
   message(FATAL_ERROR "Unknown NFSU2_EXE_BUILD '${NFSU2_EXE_BUILD}': add config/hooks-<build>.txt and its table in src/runtime/widescreen.c")
 endif()
 target_compile_definitions(NFSU2-Recompiled PRIVATE ${COMMON_DEFS} ${EXE_BUILD_DEFS})
-target_include_directories(NFSU2-Recompiled PRIVATE ${COMMON_INC})
+target_include_directories(NFSU2-Recompiled PRIVATE ${COMMON_INC} "${CMAKE_SOURCE_DIR}/third_party/myscreen")
 target_compile_options(NFSU2-Recompiled PRIVATE /W3 /Zi)
 set_source_files_properties(src/host/main.c src/runtime/nfs_runtime.c src/runtime/overrides.c src/runtime/widescreen.c
   src/shims/win32_shims.c src/platform/nfs_log.c PROPERTIES COMPILE_OPTIONS /O2)
@@ -72,4 +73,4 @@ set_source_files_properties(src/host/main.c src/runtime/nfs_runtime.c src/runtim
 target_link_options(NFSU2-Recompiled PRIVATE
   /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000
   /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO)
-target_link_libraries(NFSU2-Recompiled PRIVATE kernel32 user32 winmm dbghelp)
+target_link_libraries(NFSU2-Recompiled PRIVATE kernel32 user32 winmm dbghelp winhttp)

@@ -13,7 +13,7 @@
 
 typedef enum {
     NFS_BOOT, NFS_CPU, NFS_ICALL, NFS_IMPORT, NFS_WIN32, NFS_D3D9, NFS_THREAD,
-    NFS_FILE, NFS_AUDIO, NFS_CRASH, NFS_CAT_COUNT
+    NFS_FILE, NFS_AUDIO, NFS_CRASH, NFS_STREAM, NFS_CAT_COUNT
 } nfs_cat_t;
 
 /* Open logs/run_<timestamp>.log under `log_dir` (NULL: stderr only). */

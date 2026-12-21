@@ -5,7 +5,7 @@
 #include <time.h>
 
 static const char *k_names[NFS_CAT_COUNT] = {
-    "BOOT", "CPU", "ICALL", "IMPORT", "WIN32", "D3D9", "THREAD", "FILE", "AUDIO", "CRASH"
+    "BOOT", "CPU", "ICALL", "IMPORT", "WIN32", "D3D9", "THREAD", "FILE", "AUDIO", "CRASH", "STREAM"
 };
 static FILE *g_file;
 static char g_dir[512] = ".";

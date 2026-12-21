@@ -24,6 +24,7 @@
 #include "nfs_log.h"
 #include "nfs_runtime.h"
 #include "nfs_widescreen.h"
+#include "nfs_stream.h"
 
 static const char *k_d3d9[17] = {
     "QueryInterface", "AddRef", "Release", "RegisterSoftwareDevice", "GetAdapterCount",
@@ -218,20 +219,51 @@ static void post(uint32_t fn, const uint32_t *a, uint32_t ret) {
  * back buffer, centred on the desktop. The game itself is not told. */
 int g_nfs_windowed = 1;
 
-/* NFSU2_BACKGROUND=1 (testing): keep the game running while its window is
- * not active. The game pauses on WM_ACTIVATEAPP(FALSE); a host-side subclass
- * of its window turns that into TRUE before the guest WndProc sees it. */
+/* Keep the game running while its window is not active: NFSU2_BACKGROUND=1
+ * (testing), and always while streaming to the TV, where the player may work
+ * in another app on the PC monitor meanwhile (the game template's rule 12).
+ * The game pauses on WM_ACTIVATEAPP(FALSE); a host-side subclass of its window
+ * turns that into TRUE before the guest WndProc sees it. While streaming the
+ * subclass also hides the pointer over the game's window (rule 10): Windows
+ * asks the window under the pointer (WM_SETCURSOR), so it shows again
+ * everywhere else. */
 static WNDPROC g_game_wndproc;
+static int g_hide_pointer;
 static LRESULT CALLBACK bg_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_ACTIVATEAPP && !w) w = TRUE;
     if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) w = WA_ACTIVE;
+    if (m == WM_SETCURSOR && g_hide_pointer && LOWORD(l) == HTCLIENT) { SetCursor(NULL); return TRUE; }
     return CallWindowProcA(g_game_wndproc, h, m, w, l);
 }
 static void maybe_background(HWND hwnd) {
     const char *e = getenv("NFSU2_BACKGROUND");
-    if (!e || *e != '1' || g_game_wndproc || !hwnd) return;
+    int streaming = nfs_stream_wanted();
+    if (!streaming && (!e || *e != '1')) return;
+    if (g_game_wndproc || !hwnd) return;
+    if (streaming) {
+        const char *hp = getenv("LARECOMP_HIDE_CURSOR");
+        g_hide_pointer = !(hp && *hp == '0');
+    }
     g_game_wndproc = (WNDPROC)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, (LONG_PTR)bg_wndproc);
-    NFS_LOG(D3D9, "NFSU2_BACKGROUND: window %p keeps running when inactive (wndproc %p)", hwnd, g_game_wndproc);
+    NFS_LOG(D3D9, "%s: window %p keeps running when inactive (wndproc %p)%s",
+            streaming ? "streaming" : "NFSU2_BACKGROUND", hwnd, g_game_wndproc,
+            g_hide_pointer ? "; pointer hidden over it" : "");
+}
+
+/* While streaming, the window is borderless over the main display (the one
+ * Sunshine captures: MyScreen's Stream layout makes the virtual display the
+ * main one). The back buffer keeps the game's resolution; Direct3D stretches
+ * it to the window, so a game resolution with the display's aspect ratio
+ * (16:9 for a TV) fills the picture without distortion. */
+static void make_stream_window(HWND hwnd, uint32_t *pp) {
+    int x, y, w, h;
+    nfs_stream_set_window(hwnd);
+    nfs_stream_main_display(&x, &y, &w, &h);
+    SetWindowLongA(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
+    SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
+    NFS_LOG(D3D9, "streaming: %ux%u back buffer, borderless window %dx%d at %d,%d (main display)",
+            pp[0], pp[1], w, h, x, y);
 }
 
 static void make_windowed(uint32_t *pp, uint32_t hwnd_hint) {
@@ -241,6 +273,7 @@ static void make_windowed(uint32_t *pp, uint32_t hwnd_hint) {
     HWND hwnd = (HWND)(uintptr_t)(pp[7] ? pp[7] : hwnd_hint);
     if (!hwnd) return;
     maybe_background(hwnd);
+    if (nfs_stream_wanted()) { make_stream_window(hwnd, pp); return; }
     RECT r = { 0, 0, (LONG)(pp[0] ? pp[0] : 640), (LONG)(pp[1] ? pp[1] : 480) };
     DWORD style = WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
     AdjustWindowRect(&r, style, FALSE);

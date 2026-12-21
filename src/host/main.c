@@ -1,8 +1,15 @@
 /*
  * main.c - Windows host for the recompiled SPEED2.EXE (pcrecomp native32).
  *
- *   NFSU2-Recompiled.exe [--game-root DIR] [--trace-native] [--trace-callbacks]
+ *   NFSU2-Recompiled.exe [--game-root DIR] [--save-dir DIR] [--tv] [--fullscreen|--windowed]
+ *                        [--trace-native] [--trace-callbacks]
  *                        [pcrecomp trace options, see recomp_trace_help]
+ *
+ *   --save-dir DIR (or NFSU2_SAVE_DIR): the game's profiles go to
+ *       DIR\NFS Underground 2\ instead of Local AppData (win32_shims.c).
+ *   --tv (or LARECOMP_STREAM=1): Stream to TV through MyScreen; with
+ *       LARECOMP_STREAM_BLANK=1 this PC's screens are blacked out meanwhile
+ *       (src/runtime/stream.c).
  *
  * Boot:
  *   1. reserve the guest image range (0x400000..) before anything else lands there
@@ -22,6 +29,7 @@
 #include "nfs_runtime.h"
 #include "nfs_widescreen.h"
 #include "nfs_log.h"
+#include "nfs_stream.h"
 
 char g_nfs_game_root[MAX_PATH];
 char g_nfs_exe_path[MAX_PATH];
@@ -146,9 +154,13 @@ int main(int argc, char **argv) {
 
     char logdir[MAX_PATH] = "logs";
     const char *root_arg = getenv("NFSU2_ROOT");
+    const char *save_arg = getenv("NFSU2_SAVE_DIR");
+    int tv = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--game-root") && i + 1 < argc) root_arg = argv[++i];
         else if (!strcmp(argv[i], "--log-dir") && i + 1 < argc) strncpy(logdir, argv[++i], MAX_PATH - 1);
+        else if (!strcmp(argv[i], "--save-dir") && i + 1 < argc) save_arg = argv[++i];
+        else if (!strcmp(argv[i], "--tv")) tv = 1;
         else if (!strcmp(argv[i], "--trace-native")) native32_trace_native = 1;
         else if (!strcmp(argv[i], "--fullscreen")) { extern int g_nfs_windowed; g_nfs_windowed = 0; }
         else if (!strcmp(argv[i], "--windowed")) { extern int g_nfs_windowed; g_nfs_windowed = 1; }
@@ -179,6 +191,9 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* Saves: resolved against the starting directory too. */
+    { extern void nfs_set_save_dir(const char *); nfs_set_save_dir(save_arg); }
+
     /* 2. GAME_ROOT */
     if (root_arg) strncpy(g_nfs_game_root, root_arg, MAX_PATH - 1);
     else if (!find_game_root(g_nfs_game_root)) {
@@ -206,6 +221,23 @@ int main(int argc, char **argv) {
     int missing = native32_bind(NFS_GUEST_BASE, g_nfs_shims, g_nfs_nshims);
     NFS_LOG(IMPORT, "imports bound, %d unresolved", missing);
 
+    /* No disc check. At start-up sub_005C0D30 looks for the game disc and,
+     * not finding it, shows the modal "Please insert Disc 2" (OK retries,
+     * Cancel quits), which stopped the game before its first frame on a
+     * machine with the game installed and no disc. The game's own switch at
+     * 0x79DC60 (0 in the image) skips it: all three of its uses (005BF4B4,
+     * 005BF56A, 005C0D61) treat non-zero as "disc present". Documented
+     * SPEED2.EXE build only; NFSU2_DISC_CHECK=1 keeps the original check. */
+#ifndef NFSU2_EXE_F4BB0D99
+    {
+        const char *dc = getenv("NFSU2_DISC_CHECK");
+        volatile uint32_t *no_disc = (volatile uint32_t *)(uintptr_t)0x0079DC60u;
+        if (dc && *dc == '1') NFS_LOG(BOOT, "disc check: kept (NFSU2_DISC_CHECK=1)");
+        else if (*no_disc == 0) { *no_disc = 1; NFS_LOG(BOOT, "disc check: skipped (0x79DC60 = 1)"); }
+        else NFS_LOG(BOOT, "disc check: 0x79DC60 is %u, not this build's 0: left alone", *no_disc);
+    }
+#endif
+
     /* CPUID: no 3DNow!/3DNow!+ (extended leaf EDX bits 31/30). The lifter does
      * not model 3DNow!, and CPU-dispatched code must take the SSE/x87 paths. */
     g_cpuid_edx_ext &= ~0xC0000000u;
@@ -220,6 +252,11 @@ int main(int argc, char **argv) {
         make_guest_code_executable();
         NFS_LOG(BOOT, "NFSU2_NATIVE=1: running the ORIGINAL x86 code natively (oracle mode)");
     }
+    /* Stream to TV: wait for the TV before the game opens its window, so the
+     * window opens on the display Sunshine captures. The stream needs a
+     * window, not exclusive full screen (d3d9_trace.c make_stream_window). */
+    nfs_stream_begin(tv);
+    if (nfs_stream_wanted()) { extern int g_nfs_windowed; g_nfs_windowed = 1; }
     NFS_LOG(BOOT, "entering original entry point 0x%08X", entry);
     nfs_log_flush();
     /* The game runs on its own host thread: every guest call is a host C call,
@@ -235,6 +272,7 @@ int main(int argc, char **argv) {
     DWORD rc = 0;
     GetExitCodeThread(th, &rc);
     NFS_LOG(BOOT, "entry point returned (eax=%08lX)", rc);
+    nfs_stream_end();
     nfs_log_flush();
     return (int)rc;
 }

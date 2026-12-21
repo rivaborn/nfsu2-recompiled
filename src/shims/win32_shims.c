@@ -21,6 +21,7 @@
 #include "native32.h"
 #include "nfs_runtime.h"
 #include "nfs_log.h"
+#include "nfs_stream.h"
 
 #define ARG(i) (*(uint32_t *)(uintptr_t)(g_esp + 4 + 4 * (i)))
 #define RET(v, nargs) do { g_eax = (uint32_t)(v); g_esp += 4 + 4 * (nargs); } while (0)
@@ -208,10 +209,70 @@ static void shim_SetWindowLongA(void) {
     int idx = (int)ARG(1);
     LONG v = (LONG)ARG(2);
     if (g_nfs_windowed && is_game_window(h)) {
-        if (idx == GWL_STYLE) v = (LONG)((WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX)) | (v & WS_VISIBLE));
+        /* streaming: borderless over the main display (d3d9_trace.c make_stream_window) */
+        LONG framed = (LONG)(WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX));
+        if (idx == GWL_STYLE) v = (nfs_stream_wanted() ? (LONG)WS_POPUP : framed) | (v & WS_VISIBLE);
         else if (idx == GWL_EXSTYLE) v &= ~WS_EX_TOPMOST;
     }
     RET((uint32_t)SetWindowLongA(h, idx, v), 3);
+}
+
+
+/* ---- saves: the game's profile folder ----
+ * NFSU2 keeps its profiles in <Local AppData>\NFS Underground 2\<name>\,
+ * found through shfolder.dll!SHGetFolderPathA. NFSU2_SAVE_DIR (or --save-dir)
+ * moves Local and Roaming AppData there, so the launchers keep the profiles in
+ * the build folder (build\save\save_0\NFS Underground 2\...), where the saves
+ * repository syncs them with the store on .15. Unset: Windows' own folders,
+ * as the original game. */
+static char g_save_dir[MAX_PATH];
+void nfs_set_save_dir(const char *dir) {
+    if (!dir || !*dir) return;
+    GetFullPathNameA(dir, MAX_PATH, g_save_dir, NULL);
+    for (char *p = g_save_dir; *p; p++) if (*p == '/') *p = '\\';
+    size_t n = strlen(g_save_dir);
+    if (n > 3 && g_save_dir[n - 1] == '\\') g_save_dir[n - 1] = 0;
+    /* create every level: SHCreateDirectory would pull in shell32 */
+    char tmp[MAX_PATH];
+    strcpy(tmp, g_save_dir);
+    for (char *p = tmp + 3; *p; p++) if (*p == '\\') { *p = 0; CreateDirectoryA(tmp, NULL); *p = '\\'; }
+    CreateDirectoryA(tmp, NULL);
+    NFS_LOG(FILE, "saves: the game's AppData folder is %s", g_save_dir);
+}
+
+/* HRESULT SHGetFolderPathA(HWND, int csidl, HANDLE token, DWORD flags, LPSTR path) */
+static void shim_SHGetFolderPathA(void) {
+    typedef HRESULT (WINAPI *shgfp_t)(HWND, int, HANDLE, DWORD, LPSTR);
+    static shgfp_t real;
+    int csidl = (int)ARG(1);
+    char *path = (char *)(uintptr_t)ARG(4);
+    int folder = csidl & 0xFF;
+    HRESULT hr;
+    if (g_save_dir[0] && path && (folder == 0x1C /* CSIDL_LOCAL_APPDATA */ || folder == 0x1A /* CSIDL_APPDATA */)) {
+        strcpy(path, g_save_dir);
+        hr = S_OK;
+    } else {
+        if (!real) real = (shgfp_t)GetProcAddress(LoadLibraryA("shfolder.dll"), "SHGetFolderPathA");
+        hr = real ? real((HWND)(uintptr_t)ARG(0), csidl, (HANDLE)(uintptr_t)ARG(2), ARG(3), path) : E_FAIL;
+    }
+    NFS_LOG(FILE, "SHGetFolderPathA(csidl 0x%X) -> %08lX \"%s\"", csidl, (unsigned long)hr,
+            hr == S_OK && path ? path : "");
+    RET((uint32_t)hr, 5);
+}
+
+
+/* ---- exit: end the stream to the TV first ----
+ * The game leaves through ExitProcess, which skips the host's atexit handlers,
+ * so the stream (if the game started it) and the blanking are ended here.
+ * MyScreen would end them anyway once this process is gone (focusPid), but
+ * only after noticing; this gives the TV back at once. */
+/* VOID ExitProcess(UINT code) */
+static void shim_ExitProcess(void) {
+    UINT code = ARG(0);
+    NFS_LOG(BOOT, "ExitProcess(%u)", code);
+    nfs_stream_end();
+    nfs_log_flush();
+    ExitProcess(code);
 }
 
 
@@ -256,5 +317,7 @@ native32_shim_t g_nfs_shims[] = {
     { "SetWindowLongA", shim_SetWindowLongA },
     { "CreateFileA", shim_CreateFileA },
     { "Direct3DCreate9", shim_Direct3DCreate9 },
+    { "SHGetFolderPathA", shim_SHGetFolderPathA },
+    { "ExitProcess", shim_ExitProcess },
 };
 int g_nfs_nshims = sizeof g_nfs_shims / sizeof g_nfs_shims[0];
