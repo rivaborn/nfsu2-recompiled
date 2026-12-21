@@ -7,6 +7,7 @@
 .DESCRIPTION
   <Dest>\build\       NFSU2-Recompiled.exe, .pdb, SDL3.dll, fonts\ (the menu's); settings.ini (the menu's settings), save\save_0 (the game's profiles) and logs\ are made at the first run
   <Dest>\*.bat        launchers\*.bat: Play, Stream to TV, Stream to TV (blank this PC)
+  <Dest>\*.ps1        launchers\*.ps1: asus_power_mode.ps1 (Turbo while streaming; -Setup once)
   <Dest>\game.path    the installed game's folder (the one holding SPEED2.EXE), read by the launchers
 
   The installed game is never changed. Saves already in <Dest>\build\save are kept.
@@ -37,7 +38,7 @@ if (Test-Path $sdl) { Copy-Item $sdl $build -Force } else { Write-Warning 'build
 # fonts\Baloo2-SemiBold.ttf + OFL.txt (copied by the build): our menu's and the start screen's font
 $fonts = Join-Path $repo 'build\fonts'
 if (Test-Path $fonts) { Copy-Item $fonts $build -Recurse -Force } else { Write-Warning 'build\fonts is missing: the menu falls back to Segoe UI' }
-Copy-Item (Join-Path $repo 'launchers\*.bat') $Dest -Force
+Copy-Item (Join-Path $repo 'launchers\*.bat'), (Join-Path $repo 'launchers\*.ps1') $Dest -Force
 # game.path: one line, no trailing newline issues for "set /p"
 [IO.File]::WriteAllText((Join-Path $Dest 'game.path'), (Resolve-Path $GameRoot).Path)
 $commit = (git -C $repo rev-parse --short HEAD 2>$null)

@@ -12,6 +12,8 @@ rem  - The game keeps its own resolution and is stretched to the display: pick a
 rem    (1280x720, 1920x1080) for a TV.
 rem  - LARECOMP_STREAM_BLANK=1 blacks out this PC's screens ("Stream NFSU2 to TV (blank this PC).bat").
 rem  - Saves and the log as "Play NFSU2 Recomp.bat", which this file calls.
+rem  - ROG Ally: Turbo power mode while the game streams, the previous mode after (the encoder shares the chip's power
+rem    budget). Needs "asus_power_mode.ps1 -Setup" once (asks for admin); without it nothing changes. NFSU2_TURBO=0: off.
 setlocal
 set "LARECOMP_STREAM=1"
 if not defined MYSCREEN_EXE set "MYSCREEN_EXE=C:\Coding\rivaborn\MyScreen\dist\MyScreen.exe"
@@ -27,5 +29,16 @@ if errorlevel 1 if exist "%MYSCREEN_EXE%" (
 )
 curl.exe -s -f -m 2 %HEALTH% >nul 2>&1
 if errorlevel 1 echo MyScreen is not running on port %PORT%: the game will open on this screen.
+set "TURBO="
+if not "%NFSU2_TURBO%"=="0" schtasks /query /tn "NFSU2 Turbo" >nul 2>&1 && set "TURBO=1"
+if defined TURBO (
+    schtasks /run /tn "NFSU2 Turbo" >nul 2>&1
+    echo Power mode: Turbo while streaming ^(back to the previous mode when the game closes^).
+)
 call "%~dp0Play NFSU2 Recomp.bat" %*
-endlocal & exit /b %ERRORLEVEL%
+set "RC=%ERRORLEVEL%"
+if defined TURBO (
+    schtasks /run /tn "NFSU2 Turbo restore" >nul 2>&1
+    echo Power mode: back to the previous mode.
+)
+endlocal & exit /b %RC%
