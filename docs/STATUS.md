@@ -10,7 +10,7 @@
 | Race loading | **DONE** | attract-mode race loads and runs, 5,400+ frames, no crash (was a null read in 0x005E5110) |
 | M11 garage / M12 player-driven race | IN PROGRESS | user reports cars visible and racing; an end-to-end scripted race is not yet in the test set |
 | Audio | **DONE** | stutter fixed by the fair FIFO machine lock (patch 0008) |
-| Performance | **58 fps** (2026-12-21) | race 9-12 fps to 58.3 fps average, median 16.5 ms; streamed 43.5 to 52.2 fps (DPI-aware) (`docs/PERFORMANCE_2026_12_21.md`); `NFSU2_PERF=1/2`, `NFSU2_PROFILE=1` |
+| Performance | **58 fps** (2026-12-21) | race 9-12 fps to 58.3 fps average, median 16.5 ms; streamed 43.5 to 52.2 fps (DPI-aware), 57.7 in Turbo (45.7 in Performance) without Armoury Crate (`docs/PERFORMANCE_2026_12_21.md`); `NFSU2_PERF=1/2`, `NFSU2_PROFILE=1` |
 
 Root causes fixed today: MSVC /O1-/O2 miscompile of signed tests on
 left-aligned 16-bit lazy flags (found and diagnosed by the project owner,

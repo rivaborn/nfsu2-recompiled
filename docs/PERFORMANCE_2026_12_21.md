@@ -89,8 +89,23 @@ The scripted race drives now (`NFSU2_TAP=...,01@100000+85000` holds Throttle). O
   frame. DPI-aware is now the default when streaming.
 - Present stays under 1 ms a frame streamed: the GPU does not limit. The CPU's effective clock fell from ~108 % of
   base in the menus to ~90 % in the streamed race (the APU shares one power budget with the capture and encoder).
-  The rest of the gap is the power mode: Armoury Crate's mode sets the power limit; the Windows plans named Silent /
-  Performance / Turbo have the same processor settings, so switching only the plan changes nothing.
+- The power mode sets that budget. The Windows plans named Silent / Performance / Turbo have the same processor
+  settings, so switching only the plan changes nothing; the firmware's thermal policy does (ASUS WMI device
+  0x00120075: 0 Performance, 1 Turbo, 2 Silent; `launchers/asus_power_mode.ps1`, which the Stream launcher runs).
+  Armoury Crate overrides it while installed, so it was removed (the ASUS System Control Interface driver stays).
+
+Power mode, without Armoury Crate (the rows above were measured with it; its "Performance" had higher limits than
+the firmware's). 16-thread load, alternating: Performance 85 / 70 % of base clock, Turbo 106 / 107 %. Streamed
+driving race, DPI-aware, `NFSU2_PERF=2`, one race each (2026-12-21):
+
+| Streamed race | fps  | Median frame | CPU clock driving |
+| ------------- | ---- | ------------ | ----------------- |
+| Performance   | 45.7 | 21.4 ms      | 83 % of base      |
+| Turbo         | 57.7 | 18.1 ms      | 106 % of base     |
+
+Turbo: +26 %. (Its range, 47-78 fps, is wider: in the last windows the car was stuck facing scenery. A stream started
+right after another one ended did not connect: the SHIELD needs a pause between streams.)
+
 - Driving, the game thread's samples: lifted code 67 %, waits ~11 % (lock, GPU), d3d9 and the driver ~9 %, the
   runtime 5 % (indirect-call lookup 1.4 %), the CRT's float-to-integer helpers ~2 %.
 
