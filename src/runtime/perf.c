@@ -2,7 +2,7 @@
  * perf.c - frame profiler (NFSU2_PERF=1; off otherwise, one flag test per native call).
  *
  * Every NFSU2_PERF_SEC seconds (default 5) the log gets [perf] lines:
- *   frames   Present-to-Present periods: fps, median, p95, p99, max, share over 33 / 50 ms; time in Present a frame
+ *   frames   Present-to-Present periods: fps, median, p95, p99, max, share over 16.7 / 33 / 50 ms; time in Present
  *            (Present blocks when the GPU is three frames behind: a long time there means the GPU limits the frame)
  *   native   calls through the bridge a frame and their time on the presenting thread; the top targets by time
  *   lock     native32's machine lock per thread: held, waited (% of the window), handovers a frame
@@ -25,7 +25,9 @@
 extern uint32_t g_cur_func;
 #pragma comment(lib, "psapi.lib")
 
-int g_nfs_perf;
+int g_nfs_perf, g_nfs_perf_full;
+extern uint64_t g_direct_ticks[], g_direct_calls[];
+const char *nfs_d3d9_method_name(int i);
 
 /* ---- native calls: count and ticks per target, two tables flipped by the reporter ---- */
 #define NTAB 2048
@@ -245,12 +247,12 @@ static DWORD WINAPI reporter(void *p) {
         uint32_t n = g_nperiod[s];
         memcpy(per, g_period[s], n * sizeof *per);
         qsort(per, n, sizeof *per, cmp_u32);
-        double sum = 0; uint32_t over33 = 0, over50 = 0;
-        for (uint32_t i = 0; i < n; i++) { sum += per[i]; over33 += per[i] > 33333; over50 += per[i] > 50000; }
+        double sum = 0; uint32_t over16 = 0, over33 = 0, over50 = 0;
+        for (uint32_t i = 0; i < n; i++) { sum += per[i]; over16 += per[i] > 16667; over33 += per[i] > 33333; over50 += per[i] > 50000; }
         double fr = n ? n : 1;
-        NFS_LOG(CPU, "[perf] %.1f s: %u frames %.1f fps | ms median %.1f p95 %.1f p99 %.1f max %.1f | over 33 ms %.1f%%, over 50 ms %.1f%% | in Present %.2f ms/frame",
+        NFS_LOG(CPU, "[perf] %.1f s: %u frames %.1f fps | ms median %.1f p95 %.1f p99 %.1f max %.1f | over 16.7 ms %.1f%%, over 33 ms %.1f%%, over 50 ms %.1f%% | in Present %.2f ms/frame",
                 secs, n, n / secs, n ? per[n / 2] / 1e3 : 0, n ? per[n * 95 / 100] / 1e3 : 0, n ? per[n * 99 / 100] / 1e3 : 0,
-                n ? per[n - 1] / 1e3 : 0, 100.0 * over33 / fr, 100.0 * over50 / fr, g_in_present[s] / g_tsc_per_us / 1e3 / fr);
+                n ? per[n - 1] / 1e3 : 0, 100.0 * over16 / fr, 100.0 * over33 / fr, 100.0 * over50 / fr, g_in_present[s] / g_tsc_per_us / 1e3 / fr);
         if (g_frames_only) { g_nperiod[s] = 0; nfs_log_flush(); continue; }
 
         /* native calls: the render thread's by time and by count, the other threads' by time */
@@ -274,6 +276,22 @@ static DWORD WINAPI reporter(void *p) {
                 if (pass == 2) len += snprintf(line + len, sizeof line - len, " t%u", top[i].tid);
                 len += snprintf(line + len, sizeof line - len, " %s %.2f/%.0f", nm, top[i].ticks / g_tsc_per_us / 1e3 / fr, top[i].n / fr);
             }
+            NFS_LOG(CPU, "%s", line);
+        }
+        {   /* the direct device calls (no bridge, so not in the lines above): by time */
+            static uint64_t dt0[122], dn0[122];
+            struct { int i; uint64_t t, n; } d[122]; int nd = 0;
+            for (int i = 0; i < 122; i++) {
+                uint64_t ti = g_direct_ticks[i], ni = g_direct_calls[i];
+                if (ni > dn0[i]) { d[nd].i = i; d[nd].t = ti - dt0[i]; d[nd].n = ni - dn0[i]; nd++; }
+                dt0[i] = ti; dn0[i] = ni;
+            }
+            for (int a = 1; a < nd; a++) for (int b = a; b > 0 && d[b].t > d[b - 1].t; b--) { int ti = d[b].i; uint64_t tt = d[b].t, tn = d[b].n;
+                d[b].i = d[b - 1].i; d[b].t = d[b - 1].t; d[b].n = d[b - 1].n; d[b - 1].i = ti; d[b - 1].t = tt; d[b - 1].n = tn; }
+            uint64_t all = 0; for (int i = 0; i < nd; i++) all += d[i].t;
+            len = snprintf(line, sizeof line, "[perf] direct device calls %.2f ms/frame (ms/frame, calls/frame):", all / g_tsc_per_us / 1e3 / fr);
+            for (int i = 0; i < nd && i < 12 && len + 100 < sizeof line; i++)
+                len += snprintf(line + len, sizeof line - len, " %s %.2f/%.0f", nfs_d3d9_method_name(d[i].i), d[i].t / g_tsc_per_us / 1e3 / fr, d[i].n / fr);
             NFS_LOG(CPU, "%s", line);
         }
         {   /* the render thread's waits by site */
@@ -345,6 +363,7 @@ void nfs_perf_init(void) {
     if (!e || (*e != '1' && *e != '2')) return;
     g_nfs_perf = 1;
     g_frames_only = *e == '2';
+    g_nfs_perf_full = !g_frames_only;
     {   /* TSC ticks a microsecond now, not only at the first report: start-up gaps are timed too */
         LARGE_INTEGER qf, q0, q1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
         uint64_t r0 = __rdtsc(); Sleep(20); QueryPerformanceCounter(&q1);

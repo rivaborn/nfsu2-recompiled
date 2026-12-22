@@ -147,6 +147,8 @@ static int launch_child(void) {
     return (int)rc;
 }
 
+uint32_t g_narrow_lo = 0, g_narrow_hi = 0xFFFFFFFFu, g_narrow_ret = 1;   /* RECOMP_NARROW_GATE builds (CMake NFS_NARROW_GATE; see main) */
+
 int main(int argc, char **argv) {
     /* 1. The guest range must be reserved before the loader fills it. */
     if (!getenv("NFSU2_RECOMP_CHILD")) return launch_child();
@@ -190,6 +192,14 @@ int main(int argc, char **argv) {
     nfs_log_init(logabs);
     NFS_LOG(BOOT, "NFSU2-Recompiled starting; %d lifted functions, %d overrides",
             recomp_dispatch_count, nfs_override_count());
+    {   /* narrowed calls (lift32 call_effects) only for functions in NFSU2_NARROW=lo-hi (hex VAs; a build with
+         * RECOMP_NARROW_GATE): a bisection aid and a same-binary A/B. NFSU2_NARROW=0: none. Default: all. */
+        extern uint32_t g_narrow_lo, g_narrow_hi, g_narrow_ret; const char *e = getenv("NFSU2_NARROW");
+        if (e && *e == '0' && !e[1]) g_narrow_lo = g_narrow_hi = 0;
+        else if (e) sscanf(e, "%x-%x", &g_narrow_lo, &g_narrow_hi);
+        {   const char *r = getenv("NFSU2_NARROW_RET"); if (r && *r == '0') g_narrow_ret = 0; }   /* narrowed returns: all or none */
+        NFS_LOG(BOOT, "narrowed calls: %08X-%08X, narrowed returns %s", g_narrow_lo, g_narrow_hi, g_narrow_ret ? "on" : "off");
+    }
     if (!hold) {
         NFS_LOG(BOOT, "could not reserve guest range 0x%08X+0x%X; occupants:", NFS_GUEST_BASE, GUEST_SPAN);
         for (uint32_t a = NFS_GUEST_BASE; a < NFS_GUEST_BASE + GUEST_SPAN;) {
@@ -274,8 +284,8 @@ int main(int argc, char **argv) {
      * window, not exclusive full screen (d3d9_trace.c make_stream_window). */
     { extern void nfs_settings_load(void); nfs_settings_load(); }   /* settings.ini beside the exe (src/ui/settings.c) */
     { extern void nfs_pad_start(void); nfs_pad_start(); }   /* controllers through SDL3 (sdl_pad.c) */
-    { extern void nfs_audio_focus_init(void); nfs_audio_focus_init(); }
-    { extern void nfs_audio_watch_start(void); nfs_audio_watch_start(); }   /* default sound output and its changes, logged (audio_watch.c) */   /* sound in the background (audio_focus.c) */
+    { extern void nfs_audio_focus_init(void); nfs_audio_focus_init(); }   /* sound in the background (audio_focus.c) */
+    { extern void nfs_audio_watch_start(void); nfs_audio_watch_start(); }   /* default sound output and its changes, logged (audio_watch.c) */
     { extern void guide_block_begin(void); guide_block_begin(); }   /* the Xbox button kept for the game (guide_block.c) */
     {   /* (with the start screen the TV is waited for there, not here: the screen shows at once) */
         extern int nfs_start_screen_shows(int skip);

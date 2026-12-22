@@ -7,6 +7,7 @@
       for the whole discovery again (it takes ~12 minutes on SPEED2.EXE).
 
   run_lift.py lift  <analysis.exe> <catalog.json> <outdir> [--split N] [--names names.json] [--prefix P]
+                    [--effects call_effects.json] [--hot hot.txt]
       Lift every catalogued function with lift32.Lifter and write:
         recomp_NNNN.c          the functions, N per file
         recomp_funcs.h         declarations
@@ -16,6 +17,11 @@
       --prefix P names a second module's output (P + every file and table
       above, e.g. server_recomp_dispatch_table for server.dll) so it links
       next to SPEED2.EXE's.
+      --effects F: the table scripts/call_effects.py writes; direct calls then move only the registers and flags
+      the callee can see (lift32 call_effects, RECOMP_CALL_N / RECOMP_RETURN_N). Without it every call moves all.
+      --hot F: a list of VAs (one per line, sub_XXXXXXXX or hex; # comments), the functions a profile found hot. They
+      go to recomp_hot.c instead of their usual file, so the build can give that one file whole-program optimisation
+      and profile-guided optimisation (CMake NFS_HOT_PGO), which the 455 MB of the rest cannot have.
 
 Everything written here is derived from the game binary and is gitignored.
 """
@@ -89,7 +95,7 @@ def read_va_list(path):
     return out
 
 
-def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
+def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix="", effects_path=None, hot_path=None):
     import pefile
     from lift32 import Lifter
     info = analyze_pe(exe)
@@ -113,12 +119,38 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
     hooks = read_va_list(os.path.join(cfg, f"hooks-{build}.txt" if build else "hooks.txt"))
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
+    effects = None
+    if effects_path:
+        effects = {int(k, 16): tuple(v) for k, v in json.load(open(effects_path)).items()}
+        print(f"[*] call effects for {len(effects)} functions ({effects_path})")
     lifter = Lifter(iat_map=iat, func_names={}, lifted=lifted, precise_carry=True,
-                    hook_sites=set(hooks))
+                    hook_sites=set(hooks), call_effects=effects)
+    hot = set()
+    if hot_path:
+        for line in open(hot_path):
+            w = line.split("#", 1)[0].split()
+            if w:
+                hot.add(int(w[-1].replace("sub_", ""), 16))
+        hot &= lifted
+        print(f"[*] {len(hot)} hot functions to {prefix}recomp_hot.c ({hot_path})")
+    hot_chunk = []
     os.makedirs(outdir, exist_ok=True)
-    for fn in os.listdir(outdir):
-        if fn.startswith(prefix + "recomp_") and fn.endswith((".c", ".h")):
-            os.remove(os.path.join(outdir, fn))
+    # Files are written only when their text changes, so a re-lift that changes a few functions recompiles only
+    # their files (the generated C is ~455 MB; a full rebuild takes hours). Stale files are removed at the end.
+    written = set()
+
+    def write_if_changed(path, text):
+        written.add(os.path.basename(path))
+        try:
+            with open(path, "r", newline="") as fh:
+                if fh.read() == text:
+                    return False
+        except OSError:
+            pass
+        with open(path, "w", newline="\n") as fh:
+            fh.write(text)
+        stats["files_changed"] += 1
+        return True
 
     stats = collections.Counter()
     unimpl = collections.Counter()
@@ -133,12 +165,11 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
         if not chunk:
             return
         p = os.path.join(outdir, f"{prefix}recomp_{idx:04d}.c")
-        with open(p, "w", newline="\n") as fh:
-            fh.write(f"/* AUTO-GENERATED from {module} by run_lift.py (pcrecomp lift32). DO NOT EDIT, DO NOT COMMIT. */\n")
-            fh.write(f'#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n#include "{prefix}recomp_funcs.h"\n#include <math.h>\n#include <string.h>\n\n')
-            body = "\n\n".join(chunk)
-            fh.write(body)
-            lines_total += body.count("\n")
+        body = "\n\n".join(chunk)
+        write_if_changed(p, f"/* AUTO-GENERATED from {module} by run_lift.py (pcrecomp lift32). DO NOT EDIT, DO NOT COMMIT. */\n"
+                            f'#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n#include "{prefix}recomp_funcs.h"\n#include <math.h>\n#include <string.h>\n\n'
+                            + body)
+        lines_total += body.count("\n")
         idx += 1
         chunk = []
 
@@ -147,7 +178,7 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
         try:
             if a in overrides:
                 code = (f"/* OVERRIDE: {overrides[a]} */\n"
-                        f"void sub_{a:08X}(void) {{ recomp_func_t _f = recomp_lookup_manual(0x{a:08X}u);"
+                        f"void sub_{a:08X}(void) {{ static recomp_func_t _f; if (!_f) _f = recomp_lookup_manual(0x{a:08X}u);"
                         f" if (_f) {{ _f(); return; }} RECOMP_UNIMPL(0x{a:08X}u, \"override missing\"); }}")
                 stats["overridden"] += 1
             elif a in excluded:
@@ -171,6 +202,10 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
             if "RECOMP_ITAIL(" in line: stats["itail_sites"] += 1
         if names.get(a):
             code = f"/* {names[a]} */\n" + code
+        if a in hot:
+            hot_chunk.append(code)
+            entries.append(a)
+            continue
         chunk.append(code)
         entries.append(a)
         if len(chunk) >= split:
@@ -178,25 +213,32 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
             el = time.time() - t0
             print(f"[*] {n + 1}/{len(fds)} lifted ({el:.0f}s)", flush=True)
     flush()
+    if hot:
+        body = "\n\n".join(hot_chunk)
+        write_if_changed(os.path.join(outdir, f"{prefix}recomp_hot.c"),
+                         f"/* AUTO-GENERATED from {module} by run_lift.py: the functions a profile found hot (--hot). DO NOT EDIT. */\n"
+                         f'#define RECOMP_GENERATED_CODE\n#include "recomp_types.h"\n#include "{prefix}recomp_funcs.h"\n#include <math.h>\n#include <string.h>\n\n'
+                         + body)
+        lines_total += body.count("\n")
 
-    with open(os.path.join(outdir, f"{prefix}recomp_funcs.h"), "w", newline="\n") as fh:
-        fh.write("/* AUTO-GENERATED. DO NOT EDIT. */\n#pragma once\n#include <stdint.h>\n")
-        for a in entries:
-            fh.write(f"void sub_{a:08X}(void);\n")
-    with open(os.path.join(outdir, f"{prefix}recomp_dispatch.c"), "w", newline="\n") as fh:
-        fh.write(f'/* AUTO-GENERATED. DO NOT EDIT. */\n#include "recomp_types.h"\n#include "{prefix}recomp_funcs.h"\n\n')
-        fh.write(f"const recomp_dispatch_entry_t {prefix}recomp_dispatch_table[] = {{\n")
-        for a in sorted(entries):
-            fh.write(f"    {{ 0x{a:08X}u, sub_{a:08X} }},\n")
-        fh.write("};\n")
-        fh.write(f"const uint32_t {prefix}recomp_dispatch_count = {len(entries)};\n")
-    with open(os.path.join(outdir, f"{prefix}recomp_imports.c"), "w", newline="\n") as fh:
-        fh.write("/* AUTO-GENERATED: IAT slot -> import name, for diagnostics. */\n#include <stdint.h>\n")
-        fh.write("typedef struct { uint32_t slot; const char* name; } nfs_import_name_t;\n")
-        fh.write(f"const nfs_import_name_t {prefix}nfs_import_names[] = {{\n")
-        for slot, (dll, nm) in sorted(iat.items()):
-            fh.write(f'    {{ 0x{slot:08X}u, "{dll}!{nm}" }},\n')
-        fh.write("    { 0, 0 } };\n")
+    h = ["/* AUTO-GENERATED. DO NOT EDIT. */\n#pragma once\n#include <stdint.h>\n"]
+    h += [f"void sub_{a:08X}(void);\n" for a in entries]
+    write_if_changed(os.path.join(outdir, f"{prefix}recomp_funcs.h"), "".join(h))
+    d = [f'/* AUTO-GENERATED. DO NOT EDIT. */\n#include "recomp_types.h"\n#include "{prefix}recomp_funcs.h"\n\n',
+         f"const recomp_dispatch_entry_t {prefix}recomp_dispatch_table[] = {{\n"]
+    d += [f"    {{ 0x{a:08X}u, sub_{a:08X} }},\n" for a in sorted(entries)]
+    d += ["};\n", f"const uint32_t {prefix}recomp_dispatch_count = {len(entries)};\n"]
+    write_if_changed(os.path.join(outdir, f"{prefix}recomp_dispatch.c"), "".join(d))
+    m = ["/* AUTO-GENERATED: IAT slot -> import name, for diagnostics. */\n#include <stdint.h>\n",
+         "typedef struct { uint32_t slot; const char* name; } nfs_import_name_t;\n",
+         f"const nfs_import_name_t {prefix}nfs_import_names[] = {{\n"]
+    m += [f'    {{ 0x{slot:08X}u, "{dll}!{nm}" }},\n' for slot, (dll, nm) in sorted(iat.items())]
+    m += ["    { 0, 0 } };\n"]
+    write_if_changed(os.path.join(outdir, f"{prefix}recomp_imports.c"), "".join(m))
+    for fn in os.listdir(outdir):   # files of an earlier lift that this one did not write
+        if fn.startswith(prefix + "recomp_") and fn.endswith((".c", ".h")) and fn not in written:
+            os.remove(os.path.join(outdir, fn))
+            print(f"[*] removed stale {fn}")
 
     out = {"functions": len(entries), "files": idx, "c_lines": lines_total,
            "lift_failures": len(failed), "failures": failed[:200],
@@ -205,6 +247,7 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix=""):
            "unimplemented_sites": dict(unimpl_sites),
            "overridden": stats["overridden"], "excluded": stats["excluded"],
            "icall_sites": stats["icall_sites"], "itail_sites": stats["itail_sites"],
+           "files_changed": stats["files_changed"],
            "seconds": round(time.time() - t0)}
     json.dump(out, open(os.path.join(outdir, f"{prefix}lift_stats.json"), "w"), indent=1)
     print(json.dumps({k: v for k, v in out.items() if k not in ("failures", "unimplemented_sites")}, indent=1))
@@ -218,6 +261,8 @@ if __name__ == "__main__":
         split = int(a[a.index("--split") + 1]) if "--split" in a else 400
         names = a[a.index("--names") + 1] if "--names" in a else None
         prefix = a[a.index("--prefix") + 1] if "--prefix" in a else ""
-        cmd_lift(a[1], a[2], a[3], split, names, prefix)
+        effects = a[a.index("--effects") + 1] if "--effects" in a else None
+        hot = a[a.index("--hot") + 1] if "--hot" in a else None
+        cmd_lift(a[1], a[2], a[3], split, names, prefix, effects, hot)
     else:
         sys.exit(__doc__)

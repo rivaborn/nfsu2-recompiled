@@ -8,6 +8,8 @@ rem    AppData. They are synced with the save store on .15 before the game and p
 rem    %LOCALAPPDATA%\saves\Saves.cmd from "saves.py setup", else nothing changes).
 rem  - Stream to TV: "Stream NFSU2 to TV.bat" (it sets LARECOMP_STREAM=1 and calls this file).
 rem  - Log of the last session: logs\play.log in the build folder (the host also writes logs\run_<time>.log there).
+rem  - ROG Ally: Turbo power mode while the game runs, the previous mode after (measured: more fps played here and
+rem    streamed). Needs "asus_power_mode.ps1 -Setup" once (asks for admin); without it nothing changes. NFSU2_TURBO=0: off.
 rem Made from the saves repository's launchers\template-wait.bat: keep everything from :saves down unchanged.
 setlocal
 rem Each step is announced with the time, so a long wait shows which step it is in.
@@ -30,10 +32,20 @@ if not exist "%B%\save\save_0" mkdir "%B%\save\save_0"
 cd /d "%B%"
 if defined LARECOMP_STREAM call :say Stream to TV: the game waits for the TV to connect (at most 50 s), then opens on the display Sunshine captures.
 call :saves pre %APP%
+set "TURBO="
+if not "%NFSU2_TURBO%"=="0" schtasks /query /tn "NFSU2 Turbo" >nul 2>&1 && set "TURBO=1"
+if defined TURBO (
+    schtasks /run /tn "NFSU2 Turbo" >nul 2>&1
+    call :say Power mode: Turbo while the game runs ^(back to the previous mode when it closes^).
+)
 call :say Starting the game. This window waits until you close it. Log: logs\play.log
 "%B%\%EXE%" --game-root "%ROOT%" --save-dir "%B%\save\save_0" --log-dir "%B%\logs" %NFSU2_ARGS% %* > "%B%\logs\play.log" 2>&1
 set "RC=%ERRORLEVEL%"
 call :say The game closed, exit code %RC%.
+if defined TURBO (
+    schtasks /run /tn "NFSU2 Turbo restore" >nul 2>&1
+    call :say Power mode: back to the previous mode.
+)
 call :saves post %APP%
 if %RC% geq 1 (
     echo The game stopped with an error. Last lines of logs\play.log:

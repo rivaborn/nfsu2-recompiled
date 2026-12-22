@@ -18,6 +18,6 @@ folders work: the docstring of `tools_index.py` and `knowledge/general/04-writin
   - inputs: the build, the installed game (read only), a test save copy
   - outputs: <OutDir>\<Tag>\err.txt (the log), shot<ms>.bmp, crash_*.txt if it crashed
   - found: windows-decompile-and-recompile/15-performance-optimization.md "How to measure"
-- **`perf_summary.ps1`**: `perf_summary.ps1 -Tag <name> [-OutDir <folder>] [-Windows 6]`
+- **`perf_summary.ps1`**: `perf_summary.ps1 -Tag <name> [-OutDir <folder>] [-Windows 6 (14 for -Route drive)] [-Object]`
   - inputs: <OutDir>\<Tag>\err.txt from perf_race.ps1
   - found: windows-decompile-and-recompile/15-performance-optimization.md "How to measure"

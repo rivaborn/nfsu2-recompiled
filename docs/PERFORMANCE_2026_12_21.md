@@ -109,6 +109,66 @@ right after another one ended did not connect: the SHIELD needs a pause between 
 - Driving, the game thread's samples: lifted code 67 %, waits ~11 % (lock, GPU), d3d9 and the driver ~9 %, the
   runtime 5 % (indirect-call lookup 1.4 %), the CRT's float-to-integer helpers ~2 %.
 
+## Toward a steady 60 (second round)
+
+The question after streaming: what stands between the race and a steady 60? Each change was measured by itself on the
+handheld, Turbo on, uncapped (so the headroom above 60 shows): the scripted driving race (`decomp/tools/perf_race.ps1
+-Route drive`), `NFSU2_PERF=2`, the last 14 windows of 5 s, two A/B pairs in alternating order (four for PGO). The
+fps of a run swings between ~50 and ~110 with what is on screen, so single runs mean little; the pooled pairs do.
+
+| Change                                                                | fps (A -> B)  | p95 ms       | frames over 16.7 ms |
+| --------------------------------------------------------------------- | ------------- | ------------ | ------------------- |
+| CRT `_ftol` / `_ftol2` as native overrides                            | 69.2 -> 74.8  | 18.5 -> 16.9 | 33.7 -> 19.2 %      |
+| state blocks' Capture/Apply, buffers' Lock/Unlock as direct calls     | 72.6 -> 75.5  | 17.5 -> 16.5 | 27.3 -> 11.5 %      |
+| per-call-site cache of indirect-call targets                          | 78.7 -> 76.7  | 15.8 -> 16.8 | 18.3 -> 18.1 %      |
+| narrowed calls (lifter: registers and flags each call can see)        | 71.9 -> 77.3  | 17.8 -> 16.6 | 27.5 -> 18.1 %      |
+| PGO of the 197 hottest functions (`recomp_hot.c`)                     | 70.7 -> 80.1  | 17.3 -> 16.1 | 19.8 -> 13.6 %      |
+| Turbo for local play too (the final build, Performance -> Turbo)      | 78.2 -> 85.4  | 16.2 -> 15.1 | 10.8 -> 9.4 %       |
+
+The A of each row is the build before it (the absolute numbers drift between sessions by a few fps, the reason for
+pairs). All are on in the release build except the call-site cache (no gain: the check at 16,000 call sites costs
+what the lookup saved; `RECOMP_ICALL_CACHE`, off). Final, Turbo, driving: **85.4 fps, median frame 12.0 ms, p95
+15.1 ms, 9.4 % of frames over 16.7 ms** (was ~69 fps and a third of frames over 16.7 ms at the start of the round).
+The p95 is under 16.7 ms: the slow tenth of a second is now the busiest stretches of the track, not the average.
+
+- **The "unexplained wait"** (ZwWaitForMultipleObjects ~6 % and NtWaitForAlertByThreadId ~5 % of the game thread's
+  samples) was not one stall. The profiler now keeps, for a sample in a system DLL, only stack values that follow a
+  call instruction (the first version took any value pointing into the exe and named data variables and stale
+  frames). With that: ~4.5 % is the AMD driver's own synchronisation inside draws and Present (ordinary submission;
+  `NFSU2_PERF=1`'s new "direct device calls" line: draws ~0.65 ms a frame, 0.65 us each), ~3.8 % the machine lock.
+  What could go was ~700 calls a frame still through the bridge: `IDirect3DStateBlock9::Capture`/`Apply` (vtable
+  slots 4 and 5, ~350 each: the game saves and restores state around its draw groups) and buffers' Lock/Unlock. They
+  are direct calls now (`NFSU2_D3D_DIRECT_OBJ=0`: off).
+- **`_ftol`** was 5 % of the game thread's samples (its rounding calls in the CRT). Its contract is C's truncating
+  double-to-int64 conversion, with x87's integer indefinite for NaN and overflow (`src/runtime/overrides.c`).
+- **Narrowed calls.** Every lifted call wrote the eight registers to the globals, reloaded eight after, stored four
+  flag words, and every return wrote eight back. `scripts/call_effects.py` works out, for each function, which
+  registers its entry values feed (liveness over its blocks, its callees' needs closed over the call graph), which it
+  may change (less the ones it saves on entry and restores before every return: MSVC's ebx/esi/edi/ebp), which
+  globals may change while it runs, and whether it reads the flags it is called with; `run_lift.py lift --effects`
+  passes that to the lifter. 74 % of functions need fewer than eight registers handed over; on average a call moves
+  4.7 fewer of 16 values. Two rules were wrong at first, both found by crashes and worth keeping in mind:
+  1. A return may skip a register only if no global of it changed while the function ran, counting what its callees
+     write back and what it stores itself before a narrowed call (a function that saved esi, changed it and passed
+     it to a callee left its esi in the global; an indirect caller, which reloads all eight, picked it up).
+  2. The yield in loops (`RECOMP_BACKEDGE`) wrote all eight registers out mid-function; a mixer that runs ebp as a
+     counter, saved and restored, left its counter in the global. The yield now puts the globals back.
+  `cmake -DNFS_NARROW_GATE=ON` makes the narrowing switchable at run time (`NFSU2_NARROW=lo-hi` by callee VA,
+  `NFSU2_NARROW_RET=0`) for bisection. Calls can be gated in any mix; returns only all or none (a function returning
+  in full writes back registers its narrowed callers count on finding unchanged; gating returns by range made a
+  bisection chase a crash of the gate's own making).
+- **PGO** of all 455 MB of generated code needs more memory for one link than the machine has; the hot functions
+  can have it. `run_lift.py lift --hot config/hot.txt` writes the 197 functions with at least 0.05 % of the samples
+  (53 % of all samples) to `recomp_hot.c`; `cmake -DNFS_HOT_PGO=INSTRUMENT|OPTIMIZE` gives that one file /GL and
+  links with /LTCG and the profile; `scripts/pgo_train.ps1` builds, trains on the driving race (the runs end by
+  killing the game, so the counts are swept with pgosweep while it runs) and builds the optimised exe. The .pgd stays
+  in `build/`.
+- **Running the guest threads in parallel** was not built. The render thread waits ~5 % of a frame for the machine
+  lock, the most it could give, and the earlier lock experiments (above) gained nothing; parallel threads need a
+  register file per thread through the whole runtime (the x87 window, the flag globals, the lookup caches).
+- **Turbo** now comes with `Play NFSU2 Recomp.bat` (and so with streaming), back to the previous mode when the game
+  closes; `NFSU2_TURBO=0`: off.
+
 ## Measuring
 
 - `NFSU2_PERF=1`: every 5 s (`NFSU2_PERF_SEC`) the frame times (median, p95, p99, max, over 33/50 ms), native calls by
@@ -117,4 +177,7 @@ right after another one ended did not connect: the SHIELD needs a pause between 
 - `NFSU2_PERF=2`: frame times only.
 - `NFSU2_PROFILE=1`: the sampling profiler (names come from exported symbols only: static functions show up under
   the nearest exported name).
+  For samples in system DLLs it lists their callers: return addresses only (values after a call instruction), the
+  first three of any module and the first into the exe. `NFSU2_PROFILE_FROM=<ms>` starts it late, `NFSU2_PROFILE_TOP=N`
+  lists N functions (80), `NFSU2_PROFILE_LINES=1` adds source lines.
 - `D3D_TRACE=1`: the Direct3D usage report (off by default now: its NaN scans and set inserts cost time each call).

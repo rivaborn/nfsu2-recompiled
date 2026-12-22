@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <intrin.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,6 +158,13 @@ static int in_d3d9(uint32_t va) {
  * stay on the bridge. The counts still feed the "frame N" lines. NFSU2_D3D_DIRECT=0: off. */
 extern uint32_t g_eax, g_esp;
 static uint32_t g_real[NDEV];
+/* NFSU2_PERF=1: the time of each direct call (they skip the bridge, so its timing); perf.c reports them */
+extern int g_nfs_perf_full;
+uint64_t g_direct_ticks[NDEV + 3], g_direct_calls[NDEV + 3];   /* (+3: vertex, index buffers' Lock/Unlock, state blocks) */
+const char *nfs_d3d9_method_name(int i) { return i >= 0 && i < NDEV ? k_dev[i] : i == NDEV ? "VB Lock/Unlock" : i == NDEV + 1 ? "IB Lock/Unlock" : i == NDEV + 2 ? "StateBlock Capture/Apply" : "?"; }
+#define DT_BEGIN uint64_t _t0 = g_nfs_perf_full ? __rdtsc() : 0
+#define DT_END(i) do { if (_t0) { g_direct_ticks[i] += __rdtsc() - _t0; g_direct_calls[i]++; } } while (0)
+
 #define SARG(i) (*(uint32_t *)(uintptr_t)(g_esp + 4 + 4 * (i)))
 typedef uint32_t (__stdcall *f2_t)(uint32_t, uint32_t);
 typedef uint32_t (__stdcall *f3_t)(uint32_t, uint32_t, uint32_t);
@@ -164,12 +172,12 @@ typedef uint32_t (__stdcall *f4_t)(uint32_t, uint32_t, uint32_t, uint32_t);
 typedef uint32_t (__stdcall *f5_t)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef uint32_t (__stdcall *f7_t)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef uint32_t (__stdcall *f9_t)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-#define DSHIM2(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; g_eax = ((f2_t)g_real[i])(SARG(0), SARG(1)); g_esp += 12; }
-#define DSHIM3(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; g_eax = ((f3_t)g_real[i])(SARG(0), SARG(1), SARG(2)); g_esp += 16; }
-#define DSHIM4(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; g_eax = ((f4_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3)); g_esp += 20; }
-#define DSHIM5(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; g_eax = ((f5_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4)); g_esp += 24; }
-#define DSHIM7(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; g_eax = ((f7_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4), SARG(5), SARG(6)); g_esp += 32; }
-#define DSHIM9(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; g_eax = ((f9_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4), SARG(5), SARG(6), SARG(7), SARG(8)); g_esp += 40; }
+#define DSHIM2(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; DT_BEGIN; g_eax = ((f2_t)g_real[i])(SARG(0), SARG(1)); DT_END(i); g_esp += 12; }
+#define DSHIM3(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; DT_BEGIN; g_eax = ((f3_t)g_real[i])(SARG(0), SARG(1), SARG(2)); DT_END(i); g_esp += 16; }
+#define DSHIM4(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; DT_BEGIN; g_eax = ((f4_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3)); DT_END(i); g_esp += 20; }
+#define DSHIM5(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; DT_BEGIN; g_eax = ((f5_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4)); DT_END(i); g_esp += 24; }
+#define DSHIM7(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; DT_BEGIN; g_eax = ((f7_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4), SARG(5), SARG(6)); DT_END(i); g_esp += 32; }
+#define DSHIM9(i) static void dshim_##i(void) { g_count[i]++; g_frame_count[i]++; DT_BEGIN; g_eax = ((f9_t)g_real[i])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4), SARG(5), SARG(6), SARG(7), SARG(8)); DT_END(i); g_esp += 40; }
 /* Repeated state is not sent again. A race frame sets ~14,000 render states for ~1,400 draws, most of them to the
  * value already set; each still costs a trip through the d3d9 runtime. The last value of each render state,
  * sampler state, texture stage state, texture and shader is kept with a generation; a call with the same value in the
@@ -196,7 +204,7 @@ static void dshim_57(void) {   /* SetRenderState(this, state, value) */
     g_count[57]++; g_frame_count[57]++;
     fval_t *c = st < 256 ? &g_frs[st] : NULL;
     if (c && same(c, dev, v)) { g_eax = 0; g_esp += 16; return; }
-    uint32_t hr = ((f3_t)g_real[57])(dev, st, v);
+    DT_BEGIN; uint32_t hr = ((f3_t)g_real[57])(dev, st, v); DT_END(57);
     if (c) note(c, dev, v, hr);
     g_eax = hr; g_esp += 16;
 }
@@ -206,7 +214,7 @@ static void dshim_69(void) {   /* SetSamplerState(this, sampler, type, value) */
     int k = samp_slot(s);
     fval_t *c = k >= 0 && ty < 16 ? &g_fss[k][ty] : NULL;
     if (c && same(c, dev, v)) { g_eax = 0; g_esp += 20; return; }
-    uint32_t hr = ((f4_t)g_real[69])(dev, s, ty, v);
+    DT_BEGIN; uint32_t hr = ((f4_t)g_real[69])(dev, s, ty, v); DT_END(69);
     if (c) note(c, dev, v, hr);
     g_eax = hr; g_esp += 20;
 }
@@ -215,7 +223,7 @@ static void dshim_67(void) {   /* SetTextureStageState(this, stage, type, value)
     g_count[67]++; g_frame_count[67]++;
     fval_t *c = s < 8 && ty < 33 ? &g_ftss[s][ty] : NULL;
     if (c && same(c, dev, v)) { g_eax = 0; g_esp += 20; return; }
-    uint32_t hr = ((f4_t)g_real[67])(dev, s, ty, v);
+    DT_BEGIN; uint32_t hr = ((f4_t)g_real[67])(dev, s, ty, v); DT_END(67);
     if (c) note(c, dev, v, hr);
     g_eax = hr; g_esp += 20;
 }
@@ -225,7 +233,7 @@ static void dshim_65(void) {   /* SetTexture(this, stage, texture): the device h
     int k = samp_slot(s);
     fval_t *c = k >= 0 ? &g_ftex[k] : NULL;
     if (c && same(c, dev, v)) { g_eax = 0; g_esp += 16; return; }
-    uint32_t hr = ((f3_t)g_real[65])(dev, s, v);
+    DT_BEGIN; uint32_t hr = ((f3_t)g_real[65])(dev, s, v); DT_END(65);
     if (c) note(c, dev, v, hr);
     g_eax = hr; g_esp += 16;
 }
@@ -233,7 +241,7 @@ static void dshim_107(void) {   /* SetPixelShader(this, shader) */
     uint32_t dev = SARG(0), v = SARG(1);
     g_count[107]++; g_frame_count[107]++;
     if (same(&g_fps, dev, v)) { g_eax = 0; g_esp += 12; return; }
-    uint32_t hr = ((f2_t)g_real[107])(dev, v);
+    DT_BEGIN; uint32_t hr = ((f2_t)g_real[107])(dev, v); DT_END(107);
     note(&g_fps, dev, v, hr);
     g_eax = hr; g_esp += 12;
 }
@@ -241,7 +249,7 @@ static void dshim_92(void) {   /* SetVertexShader(this, shader) */
     uint32_t dev = SARG(0), v = SARG(1);
     g_count[92]++; g_frame_count[92]++;
     if (same(&g_fvs, dev, v)) { g_eax = 0; g_esp += 12; return; }
-    uint32_t hr = ((f2_t)g_real[92])(dev, v);
+    DT_BEGIN; uint32_t hr = ((f2_t)g_real[92])(dev, v); DT_END(92);
     note(&g_fvs, dev, v, hr);
     g_eax = hr; g_esp += 12;
 }
@@ -292,6 +300,24 @@ static void addref_release_direct(uint32_t fn) {
     n++;
 }
 
+/* Vertex and index buffers' Lock and Unlock (vtable slots 11 and 12): ~350 of each a race frame, every one through
+ * the bridge before. They wait on the GPU at worst, never on a guest thread. Taken from the first buffer of each kind
+ * the device creates. NFSU2_D3D_DIRECT=0 or NFSU2_D3D_DIRECT_OBJ=0: off. */
+static uint32_t g_buf_real[4];   /* VB Lock, VB Unlock, IB Lock, IB Unlock */
+static void bshim_vb_lock(void)   { DT_BEGIN; g_eax = ((f5_t)g_buf_real[0])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4)); DT_END(NDEV); g_esp += 24; }
+static void bshim_vb_unlock(void) { DT_BEGIN; g_eax = ((f1_t)g_buf_real[1])(SARG(0)); DT_END(NDEV); g_esp += 8; }
+static void bshim_ib_lock(void)   { DT_BEGIN; g_eax = ((f5_t)g_buf_real[2])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4)); DT_END(NDEV + 1); g_esp += 24; }
+static void bshim_ib_unlock(void) { DT_BEGIN; g_eax = ((f1_t)g_buf_real[3])(SARG(0)); DT_END(NDEV + 1); g_esp += 8; }
+static void buffer_direct(int ib, uint32_t obj) {
+    static const recomp_func_t k[4] = { bshim_vb_lock, bshim_vb_unlock, bshim_ib_lock, bshim_ib_unlock };
+    const char *e = getenv("NFSU2_D3D_DIRECT"), *e2 = getenv("NFSU2_D3D_DIRECT_OBJ");
+    if ((e && *e == '0') || (e2 && *e2 == '0') || g_buf_real[2 * ib] || obj < 0x10000u) return;
+    const uint32_t *vt = *(const uint32_t **)(uintptr_t)obj;
+    if (!in_d3d9(vt[11]) || !in_d3d9(vt[12])) return;
+    for (int s = 0; s < 2; s++) { g_buf_real[2 * ib + s] = vt[11 + s]; native32_set_direct(vt[11 + s], k[2 * ib + s]); }
+    NFS_LOG(D3D9, "direct calls: %s buffers' Lock and Unlock", ib ? "index" : "vertex");
+}
+
 static void direct_install(const uint32_t *vt) {
     const char *e = getenv("NFSU2_D3D_DIRECT");
     if (e && *e == '0') return;
@@ -319,6 +345,13 @@ static void name_unknown(uint32_t fn) {
     /* AddRef / Release of Direct3D objects (textures: ~7,500 each a race frame): direct calls too */
     if (m && m == GetModuleHandleA("d3d9.dll")) addref_release_direct(fn);
 
+    if (m && m == GetModuleHandleA("d3d9.dll") && g_last_this >= 0x10000u) {   /* which method: its slot in `this`'s vtable */
+        int slot = -1; uint32_t vt0 = 0;
+        __try { const uint32_t *vt = *(const uint32_t **)(uintptr_t)g_last_this; vt0 = (uint32_t)(uintptr_t)vt;
+                for (int k = 0; k < 64 && slot < 0; k++) if (vt[k] == fn) slot = k; } __except (1) { }
+        NFS_LOG(D3D9, "d3d9%s: slot %d of the vtable at %08X (this %08X)", off, slot, vt0, g_last_this);
+    }
+
     /* Code the game wrote at run time (its sound mixer): kept whole, so its thousands of calls back into lifted code
      * nest inside one claim of the machine instead of taking it each time. */
     MEMORY_BASIC_INFORMATION mbi;
@@ -339,12 +372,30 @@ void nfs_perf_post(uint32_t fn, int is_present);
 void nfs_perf_init(void);
 double nfs_audio_watch_secs(void);
 static uint32_t g_sb_apply[4];   /* IDirect3DStateBlock9::Apply (vtable slot 5) of the state blocks seen */
+/* Capture and Apply (slots 4 and 5): ~350 of each a race frame (the game saves and restores state around its draws),
+ * through the bridge before. Direct, like the device's state calls; Apply still resets the repeated-state filter.
+ * NFSU2_D3D_DIRECT=0 or NFSU2_D3D_DIRECT_OBJ=0: off. */
+static uint32_t g_sb_capture[4];
+#define SBSHIM(k) \
+    static void sbshim_capture_##k(void) { DT_BEGIN; g_eax = ((f1_t)g_sb_capture[k])(SARG(0)); DT_END(NDEV + 2); g_esp += 8; } \
+    static void sbshim_apply_##k(void) { DT_BEGIN; g_eax = ((f1_t)g_sb_apply[k])(SARG(0)); DT_END(NDEV + 2); filter_invalidate(); g_esp += 8; }
+SBSHIM(0) SBSHIM(1) SBSHIM(2) SBSHIM(3)
+static const recomp_func_t k_sb_capture[4] = { sbshim_capture_0, sbshim_capture_1, sbshim_capture_2, sbshim_capture_3 };
+static const recomp_func_t k_sb_apply[4] = { sbshim_apply_0, sbshim_apply_1, sbshim_apply_2, sbshim_apply_3 };
 static void note_stateblock(uint32_t sb) {
     if (sb < 0x10000u) return;
-    uint32_t ap = (*(const uint32_t **)(uintptr_t)sb)[5];
+    const uint32_t *vt = *(const uint32_t **)(uintptr_t)sb;
+    uint32_t ap = vt[5];
     for (int k = 0; k < 4; k++) {
         if (g_sb_apply[k] == ap) return;
-        if (!g_sb_apply[k]) { g_sb_apply[k] = ap; NFS_LOG(D3D9, "state block Apply at %08X: repeated-state filter resets there", ap); return; }
+        if (!g_sb_apply[k]) {
+            g_sb_apply[k] = ap;
+            const char *e = getenv("NFSU2_D3D_DIRECT"), *e2 = getenv("NFSU2_D3D_DIRECT_OBJ");
+            int direct = !(e && *e == '0') && !(e2 && *e2 == '0') && in_d3d9(vt[4]) && in_d3d9(ap);
+            if (direct) { g_sb_capture[k] = vt[4]; native32_set_direct(vt[4], k_sb_capture[k]); native32_set_direct(ap, k_sb_apply[k]); }
+            NFS_LOG(D3D9, "state block Apply at %08X: repeated-state filter resets there%s", ap, direct ? "; Capture and Apply are direct calls" : "");
+            return;
+        }
     }
 }
 /* DirectSound failures: every failed call into dsound.dll (HRESULT < 0) is logged, the first 40 in full and then each
@@ -429,6 +480,8 @@ static void post(uint32_t fn, const uint32_t *a, uint32_t ret) {
     if (i == D_RESET) NFS_LOG(D3D9, "Reset -> %08X", ret);
     switch (i) {   /* the repeated-state filter: when the device's state may have changed behind it */
     case D_RESET: case D_PRESENT: filter_invalidate(); break;
+    case 26: case 27: /* CreateVertexBuffer / CreateIndexBuffer(this, length, usage, fvf|format, pool, out, shared) */
+        if (ret == 0) buffer_direct(i == 27, *(uint32_t *)(uintptr_t)a[5]); break;
     case 59 /* CreateStateBlock(this, type, out) */: if (ret == 0) note_stateblock(*(uint32_t *)(uintptr_t)a[2]); break;
     case 60 /* BeginStateBlock */: if (ret == 0) g_frec = 1; filter_invalidate(); break;
     case 61 /* EndStateBlock(this, out) */: g_frec = 0; filter_invalidate(); if (ret == 0) note_stateblock(*(uint32_t *)(uintptr_t)a[1]); break;

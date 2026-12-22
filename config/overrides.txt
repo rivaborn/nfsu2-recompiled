@@ -3,3 +3,5 @@
 # VA        reason
 0x006F5FC5  Cyrix probe (sahf/div/lahf): DIV flags are undefined and not modelled
 0x0075CFD0  CRT memcpy/memmove: computed jumps into unrolled blocks are not all lifted entries
+0x0075DD28  CRT _ftol: hot in a race; its contract is C's truncating double -> int64 conversion
+0x0075BED4  CRT _ftol2 (x87 path): the same contract as _ftol

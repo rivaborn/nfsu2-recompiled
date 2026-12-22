@@ -1,0 +1,238 @@
+From b4625ebde3995ebd8519493b1cde5443933267df Mon Sep 17 00:00:00 2001
+From: rivaborn <32248966+rivaborn@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:35:49 -0500
+Subject: [PATCH] lift32/recomp_types: narrowed calls from a whole-program
+ analysis; ICALL site cache (opt-in)
+
+- Lifter(call_effects=...): a direct call to a function in the table hands over only the
+  registers the callee may read (RECOMP_CALL_N), takes back only those it may change, and
+  passes the flags only if it may read them; a function returns writing back only what it
+  may have changed in the globals (RECOMP_RETURN_N). Masks come from the host's analysis
+  (nfsu2-recompiled scripts/call_effects.py). +7.5 % race fps in NFSU2.
+- RECOMP_BACKEDGE's yield puts the register globals back after the hook, so a function that
+  saves, uses and restores a register does not leave the loop's value in its global.
+- RECOMP_NARROW_GATE: narrowed call sites by callee VA range and narrowed returns on/off at
+  run time (bisection aid, same-binary A/B).
+- RECOMP_ICALL_CACHE: per-site inline cache in RECOMP_ICALL/ITAIL, g_icall_cache_gen moved
+  by native32_set_direct. Measured no faster in NFSU2; opt-in.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ runtime/native32/native32.c     |  2 +
+ runtime/recomp32/recomp_types.h | 90 ++++++++++++++++++++++++++++++---
+ tools/lift/lift32.py            | 20 +++++++-
+ 3 files changed, 103 insertions(+), 9 deletions(-)
+
+diff --git a/runtime/native32/native32.c b/runtime/native32/native32.c
+index f5794b9..06fd4c5 100644
+--- a/runtime/native32/native32.c
++++ b/runtime/native32/native32.c
+@@ -458,8 +458,10 @@ static struct { uint32_t va; recomp_func_t f; } g_lookup_cache[LOOKUP_CACHE];
+ #define DIRECT_MAX 256
+ static struct { uint32_t va; recomp_func_t f; } g_direct[DIRECT_MAX];
+ static int g_direct_n;
++uint32_t g_icall_cache_gen;   /* RECOMP_ICALL_CACHE: 0 = per-site caches off; moved whenever a mapping changes */
+ void native32_set_direct(uint32_t va, recomp_func_t f) {
+     int i;
++    if (g_icall_cache_gen) g_icall_cache_gen++;
+     for (i = 0; i < g_direct_n; i++) if (g_direct[i].va == va) break;
+     if (i == g_direct_n) { if (g_direct_n == DIRECT_MAX) return; g_direct_n++; }
+     g_direct[i].va = va;
+diff --git a/runtime/recomp32/recomp_types.h b/runtime/recomp32/recomp_types.h
+index 5286bd3..d09ab89 100644
+--- a/runtime/recomp32/recomp_types.h
++++ b/runtime/recomp32/recomp_types.h
+@@ -123,14 +123,39 @@ extern const uint32_t recomp_dispatch_count;
+ #define RECOMP_REGS_LOCALS uint32_t l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp;
+ #define RECOMP_REGS_OUT() (g_eax = l_eax, g_ecx = l_ecx, g_edx = l_edx, g_ebx = l_ebx, g_esp = l_esp, g_esi = l_esi, g_edi = l_edi, g_ebp = l_ebp)
+ #define RECOMP_REGS_IN() (l_eax = g_eax, l_ecx = g_ecx, l_edx = g_edx, l_ebx = g_ebx, l_esp = g_esp, l_esi = g_esi, l_edi = g_edi, l_ebp = g_ebp)
++/* Only the registers in mask m (bit 0 eax .. bit 7 ebp; lift32 call_effects): m is a constant, the tests fold. */
++#define RECOMP_REGS_OUT_N(m) do { if ((m) & 1) g_eax = l_eax; if ((m) & 2) g_ecx = l_ecx; if ((m) & 4) g_edx = l_edx; \
++    if ((m) & 8) g_ebx = l_ebx; if ((m) & 16) g_esp = l_esp; if ((m) & 32) g_esi = l_esi; if ((m) & 64) g_edi = l_edi; \
++    if ((m) & 128) g_ebp = l_ebp; } while (0)
++#define RECOMP_REGS_IN_N(m) do { if ((m) & 1) l_eax = g_eax; if ((m) & 2) l_ecx = g_ecx; if ((m) & 4) l_edx = g_edx; \
++    if ((m) & 8) l_ebx = g_ebx; if ((m) & 16) l_esp = g_esp; if ((m) & 32) l_esi = g_esi; if ((m) & 64) l_edi = g_edi; \
++    if ((m) & 128) l_ebp = g_ebp; } while (0)
+ #else
+ #define RECOMP_REGS_LOCALS
+ #define RECOMP_REGS_OUT() ((void)0)
+ #define RECOMP_REGS_IN() ((void)0)
++#define RECOMP_REGS_OUT_N(m) ((void)0)
++#define RECOMP_REGS_IN_N(m) ((void)0)
+ #endif
+ /* The one way out of a lifted function body: the registers go back to the
+  * globals first when they are locals. */
+ #define RECOMP_RETURN() do { RECOMP_REGS_OUT(); return; } while (0)
++/* RECOMP_NARROW_GATE: narrowed call sites apply only to callees whose VA is in [g_narrow_lo, g_narrow_hi), and
++ * narrowed returns only while g_narrow_ret is set (the host sets both; otherwise everything moves, as before). Calls
++ * can be gated by range in any mix, since a full call is always right. Returns cannot: a function returning in full
++ * writes back registers its narrowed callers count on finding unchanged, so they are one switch for all. A bisection
++ * aid for a wrong call_effects entry, and a same-binary A/B; it costs a compare per call. */
++#ifdef RECOMP_NARROW_GATE
++extern uint32_t g_narrow_lo, g_narrow_hi, g_narrow_ret;
++#define RECOMP_NARROW_ON(va) ((uint32_t)(va) - g_narrow_lo < g_narrow_hi - g_narrow_lo)
++#define RECOMP_NARROW_RET_ON(va) (g_narrow_ret)
++#else
++#define RECOMP_NARROW_ON(va) 1
++#define RECOMP_NARROW_RET_ON(va) 1
++#endif
++/* A return that writes back only what the function may have changed in the globals (lift32 call_effects): its
++ * callers take back only its mods, and the other registers' globals are as they were on entry. */
++#define RECOMP_RETURN_N(va, m) do { if (RECOMP_NARROW_RET_ON(va)) RECOMP_REGS_OUT_N(m); else RECOMP_REGS_OUT(); return; } while (0)
+ 
+ #if defined(RECOMP_GENERATED_CODE) && !defined(RECOMP_LOCAL_REGS)
+ #define eax g_eax
+@@ -1077,6 +1102,48 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+     g_cur_func = _caller;  /* the callee RECOMP_ENTER clobbered it */ \
+ } while(0)
+ 
++/* Per-site inline cache (RECOMP_ICALL_CACHE): each indirect call or jump keeps the last target it resolved to a
++ * lifted function or a direct shim, so a site that keeps calling the same method (most do) skips the override list
++ * and the hashed lookup. Native targets are not kept (recomp_lookup_import sets g_native_target for the bridge). The
++ * host bumps g_icall_cache_gen whenever a mapping may change (a direct call installed), which empties every site; it
++ * starts at 0 = off, so a host turns the caches on by setting it to 1. Lifted code holds the machine, so the per-site
++ * statics need no lock. */
++#ifdef RECOMP_ICALL_CACHE
++extern uint32_t g_icall_cache_gen;
++#define RECOMP_ICALL_RESOLVE(_va, _fn) do { \
++    static uint32_t _ic_va, _ic_gen; static recomp_func_t _ic_fn; \
++    if (_va == _ic_va && _ic_gen == g_icall_cache_gen && _ic_gen) _fn = _ic_fn; \
++    else { \
++        _fn = recomp_lookup_manual(_va); \
++        if (!_fn) _fn = recomp_lookup(_va); \
++        if (_fn) { _ic_va = _va; _ic_fn = _fn; _ic_gen = g_icall_cache_gen; } \
++        else _fn = recomp_lookup_import(_va); \
++    } \
++} while (0)
++#else
++#define RECOMP_ICALL_RESOLVE(_va, _fn) do { \
++    _fn = recomp_lookup_manual(_va); \
++    if (!_fn) _fn = recomp_lookup(_va); \
++    if (!_fn) _fn = recomp_lookup_import(_va); \
++} while (0)
++#endif
++
++/* A direct call that moves only what the callee may read (rd) and change (md), and the flags only if it may read
++ * them (fl); masks from lift32 call_effects. */
++#define RECOMP_CALL_N(func, va, rd, md, fl) do { \
++    uint32_t _caller = g_cur_func; \
++    PUSH32(esp, RECOMP_RETADDR); \
++    if (RECOMP_NARROW_ON(va)) { \
++        if (fl) RECOMP_FLAGS_OUT(); \
++        RECOMP_REGS_OUT_N(rd); \
++        func(); \
++        RECOMP_REGS_IN_N(md); \
++    } else { \
++        RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); func(); RECOMP_REGS_IN(); \
++    } \
++    g_cur_func = _caller; \
++} while(0)
++
+ /* Indirect call through dispatch */
+ #define RECOMP_ICALL(target_va) do { \
+     uint32_t _va = (uint32_t)(target_va); \
+@@ -1084,9 +1151,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+     g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
+     g_icall_trace_idx++; \
+     g_icall_count++; \
+-    recomp_func_t _fn = recomp_lookup_manual(_va); \
+-    if (!_fn) _fn = recomp_lookup(_va); \
+-    if (!_fn) _fn = recomp_lookup_import(_va); \
++    recomp_func_t _fn; RECOMP_ICALL_RESOLVE(_va, _fn); \
+     if (_fn) { \
+         uint32_t _caller = g_cur_func; \
+         PUSH32(esp, RECOMP_RETADDR); \
+@@ -1112,9 +1177,7 @@ void recomp_unresolved(const char *kind, uint32_t va, uint32_t from);
+     g_icall_from[g_icall_trace_idx & (ICALL_TRACE_SIZE-1)] = g_cur_func; \
+     g_icall_trace_idx++; \
+     g_icall_count++; \
+-    recomp_func_t _fn = recomp_lookup_manual(_va); \
+-    if (!_fn) _fn = recomp_lookup(_va); \
+-    if (!_fn) _fn = recomp_lookup_import(_va); \
++    recomp_func_t _fn; RECOMP_ICALL_RESOLVE(_va, _fn); \
+     if (_fn) { RECOMP_FLAGS_OUT(); RECOMP_REGS_OUT(); _fn(); RECOMP_REGS_IN(); } \
+     else if (_va == RECOMP_RETADDR) { /* setjmp and friends return by jumping \
+         to the saved return address; that is a return, not a missing target. */ } \
+@@ -1171,10 +1234,23 @@ RECOMP_WEAK uint32_t g_backedges;
+ #ifndef RECOMP_YIELD_EVERY
+ #define RECOMP_YIELD_EVERY 0x10000u
+ #endif
++/* The yield writes the registers out (a host hook may look at them) and puts the globals back afterwards: with
++ * lift32 call_effects a function returns writing back only some registers, so the globals of the others must be
++ * as they were on entry. A register it saves, uses and restores (a mixer that runs ebp as a counter) would otherwise
++ * be left in its global with the loop's value, for an indirect caller to reload. */
++#ifdef RECOMP_LOCAL_REGS
++#define RECOMP_YIELD_REGS() do { \
++    uint32_t _s0 = g_eax, _s1 = g_ecx, _s2 = g_edx, _s3 = g_ebx, _s4 = g_esp, _s5 = g_esi, _s6 = g_edi, _s7 = g_ebp; \
++    RECOMP_REGS_OUT(); recomp_yield_hook(); RECOMP_REGS_IN(); \
++    g_eax = _s0; g_ecx = _s1; g_edx = _s2; g_ebx = _s3; g_esp = _s4; g_esi = _s5; g_edi = _s6; g_ebp = _s7; \
++} while (0)
++#else
++#define RECOMP_YIELD_REGS() recomp_yield_hook()
++#endif
+ #define RECOMP_BACKEDGE() do { \
+     if (++g_backedges >= RECOMP_YIELD_EVERY && recomp_yield_hook) { \
+         g_backedges = 0; \
+-        RECOMP_REGS_OUT(); recomp_yield_hook(); RECOMP_REGS_IN(); \
++        RECOMP_YIELD_REGS(); \
+     } } while (0)
+ 
+ /* Host hook before the instruction at `va` (Lifter hook_sites). The host
+diff --git a/tools/lift/lift32.py b/tools/lift/lift32.py
+index 1cd9bf5..0133407 100644
+--- a/tools/lift/lift32.py
++++ b/tools/lift/lift32.py
+@@ -235,13 +235,21 @@ class Lifter:
+     def __init__(self, iat_map: dict = None, func_names: dict = None,
+                  lifted: set = None, precise_sbb: bool = False,
+                  patch_sites: set = None, precise_carry: bool = False,
+-                 reloc=None, hook_sites: set = None):
++                 reloc=None, hook_sites: set = None, call_effects: dict = None):
+         """
+         iat_map: VA -> (dll, func_name) for import resolution
+         func_names: VA -> name for known function names
+         """
+         self.iat_map = iat_map or {}
+         self.func_names = func_names or {}
++        # call_effects: VA -> (reads, mods, reads_flags), each register set a mask in REGS order (eax ecx edx ebx esp
++        # esi edi ebp = bits 0..7), from a whole-program analysis the host runs (nfsu2-recompiled scripts/
++        # call_effects.py). With it, a direct call to a function in the table hands over only the registers the
++        # callee may read, takes back only those it may change, and passes the flags only if it may read them
++        # (RECOMP_CALL_N); a function in the table writes back only its own `mods` when it returns
++        # (RECOMP_RETURN_N). Only meaningful with RECOMP_LOCAL_REGS; None = every call moves everything.
++        self.call_effects = call_effects
++        self._cur_effects = None
+         # VAs that will actually be emitted. Direct calls to anything else
+         # (garbage targets from data decoded as code) degrade to RECOMP_ICALL,
+         # which logs at runtime instead of failing the link on a symbol nobody
+@@ -1451,6 +1459,9 @@ class Lifter:
+                     lines.append(f"RECOMP_CALL(recomp_{self.func_names[target]}); {comment}")
+                 elif self.lifted is not None and target not in self.lifted:
+                     lines.append(f"RECOMP_ICALL(0x{target:08X}u); {comment} /* not lifted */")
++                elif self.call_effects is not None and target in self.call_effects:
++                    rd, md, fl = self.call_effects[target][:3]
++                    lines.append(f"RECOMP_CALL_N(sub_{target:08X}, 0x{target:08X}u, 0x{rd:02X}u, 0x{md:02X}u, {int(bool(fl))}); {comment}")
+                 else:
+                     lines.append(f"RECOMP_CALL(sub_{target:08X}); {comment}")
+             else:
+@@ -2152,6 +2163,7 @@ class Lifter:
+         """Lift an entire function to C code."""
+         lines = []
+         name = func.name
++        self._cur_effects = self.call_effects.get(func.address) if self.call_effects is not None else None
+ 
+         lines.append(f"void {name}(void) {{")
+         lines.append(f"    int _fpu_cmp = 0;")
+@@ -2214,4 +2226,8 @@ class Lifter:
+         # Every exit writes local registers back (RECOMP_RETURN is a plain
+         # `return` unless RECOMP_LOCAL_REGS). Rewritten on the text so that no
+         # emitter of a `return;` can forget it.
+-        return re.sub(r'\breturn;', 'RECOMP_RETURN();', '\n'.join(lines))
++        # (the 4th entry, when present, is what the function writes back: its own mods and every global its callees
++        # may have written, so registers outside it keep the global they had on entry)
++        wb = self._cur_effects[3] if self._cur_effects and len(self._cur_effects) > 3 else (self._cur_effects or (0, 0xFF))[1]
++        ret = f'RECOMP_RETURN_N(0x{func.address:08X}u, 0x{wb:02X}u);' if self._cur_effects else 'RECOMP_RETURN();'
++        return re.sub(r'\breturn;', ret, '\n'.join(lines))
+-- 
+2.56.1.windows.2
+

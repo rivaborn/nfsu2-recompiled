@@ -24,8 +24,15 @@ set(RT "${PCRECOMP}/runtime")
 set(NFS_EXTRA_DEFS "RECOMP_X87_WINDOW;RECOMP_LOCAL_REGS;RECOMP_MEM_QUAL=" CACHE STRING "extra compile definitions for generated code and runtime")
 # NFS_NATIVE_RANGE_AID: every lifted function checks at entry whether NFSU2_NATIVE_RANGE sends it to the original
 # machine code (a bisection aid, docs/HYBRID.md). The check costs on each of the frame's calls: off unless asked for.
+# NFS_NARROW_GATE: narrowed calls (run_lift.py --effects) switchable at run time, NFSU2_NARROW=lo-hi and
+# NFSU2_NARROW_RET=0 (a bisection aid for a wrong call_effects entry; costs a compare per call).
+option(NFS_NARROW_GATE "narrowed calls switchable at run time (bisection aid)" OFF)
 option(NFS_NATIVE_RANGE_AID "lifted functions honour NFSU2_NATIVE_RANGE (bisection aid; costs a check per call)" OFF)
+# (RECOMP_ICALL_CACHE, a per-site cache in every indirect call: measured no faster on 2026-12-21, so not defined)
 set(COMMON_DEFS RECOMP_FLAT_MEMORY RECOMP_STRICT_ICALL _CRT_SECURE_NO_WARNINGS ${NFS_EXTRA_DEFS})
+if(NFS_NARROW_GATE)
+  list(APPEND COMMON_DEFS RECOMP_NARROW_GATE)
+endif()
 if(NFS_NATIVE_RANGE_AID)
   list(APPEND COMMON_DEFS RECOMP_NATIVE_RANGE)
 endif()
@@ -46,6 +53,15 @@ foreach(src ${GEN_SOURCES})
     set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "${NFS_GEN_OPT}")
   endif()
 endforeach()
+# The functions a profile found hot (run_lift.py --hot) are in recomp_hot.c. That one file can have whole-program
+# and profile-guided optimisation; the other 455 MB cannot (one LTCG link of all of it needs more memory than the
+# machine has). NFS_HOT_PGO: OFF; GL (/GL + /LTCG); INSTRUMENT (a build that writes a profile when it runs: put
+# pgort140.dll beside the exe, run a race, quit); OPTIMIZE (uses NFS_HOT_PGD, the merged profile).
+set(NFS_HOT_PGO "OFF" CACHE STRING "OFF, GL, INSTRUMENT or OPTIMIZE: whole-program/profile-guided optimisation of recomp_hot.c")
+set(NFS_HOT_PGD "${CMAKE_BINARY_DIR}/NFSU2-Recompiled.pgd" CACHE FILEPATH "the profile database for NFS_HOT_PGO")
+if(EXISTS "${GEN_DIR}/recomp_hot.c" AND NOT NFS_HOT_PGO STREQUAL "OFF")
+  set_source_files_properties("${GEN_DIR}/recomp_hot.c" PROPERTIES COMPILE_OPTIONS "${NFS_GEN_OPT};/GL")
+endif()
 
 # ---- host ----
 add_executable(NFSU2-Recompiled
@@ -101,6 +117,13 @@ set_source_files_properties(src/ui/menu.cpp src/ui/option_rows.cpp third_party/i
 target_link_options(NFSU2-Recompiled PRIVATE
   /BASE:0x60000000 /DYNAMICBASE:NO /LARGEADDRESSAWARE /STACK:0x100000
   /DEBUG /SUBSYSTEM:CONSOLE /INCREMENTAL:NO)
+if(NFS_HOT_PGO STREQUAL "GL")
+  target_link_options(NFSU2-Recompiled PRIVATE /LTCG)
+elseif(NFS_HOT_PGO STREQUAL "INSTRUMENT")
+  target_link_options(NFSU2-Recompiled PRIVATE /LTCG /GENPROFILE:PGD=${NFS_HOT_PGD})
+elseif(NFS_HOT_PGO STREQUAL "OPTIMIZE")
+  target_link_options(NFSU2-Recompiled PRIVATE /LTCG /USEPROFILE:PGD=${NFS_HOT_PGD})
+endif()
 target_link_libraries(NFSU2-Recompiled PRIVATE kernel32 user32 winmm dbghelp winhttp d3d9 ole32 advapi32 shell32)
 # the menu's font (Baloo 2, OFL) beside the exe: fonts\Baloo2-SemiBold.ttf
 add_custom_command(TARGET NFSU2-Recompiled POST_BUILD

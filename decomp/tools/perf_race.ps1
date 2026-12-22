@@ -2,7 +2,7 @@
 purpose: run the recompiled game into a race on a scripted route with the frame-time aid on, stop it after a time,
   and print each 5-second [perf] line (optionally screenshots at fixed times)
 usage:   perf_race.ps1 -Tag <name> -GameRoot <folder with SPEED2.EXE> -SaveDir <a COPY of a test save, never the
-  player's> [-Secs 140] [-Route race|none|<NFSU2_TAP list>] [-Shots <ms,ms,...>] [-Env @{ NFSU2_PERF='2'; ... }]
+  player's> [-Secs 140] [-Route race|drive|none|<NFSU2_TAP list>] [-Shots <ms,ms,...>] [-Env @{ NFSU2_PERF='2'; ... }]
   [-Exe <NFSU2-Recompiled.exe>] [-OutDir <folder>]. Logs go to <OutDir>\<Tag> (default: the repo's logs\perf).
 used:    the race speed work, 2026-12-21 (about sixty runs: every A/B in docs/PERFORMANCE_2026_12_21.md)
 status:  active
@@ -31,6 +31,8 @@ New-Item -ItemType Directory -Force $ld | Out-Null
 # Quick Race > Circuit > Resort Loop > Peugeot 206 > automatic: the race starts ~95-100 s after launch (test save).
 $tap = switch ($Route) {
     'race' { '20@30000,20@36000,20@44000,20@52000,20@60000,20@68000,20@76000,20@84000' }
+    # the race, then Throttle held from 100 s to 185 s: the car drives (run it with -Secs 185)
+    'drive' { '20@30000,20@36000,20@44000,20@52000,20@60000,20@68000,20@76000,20@84000,01@100000+85000' }
     'none' { '' }
     default { $Route }
 }

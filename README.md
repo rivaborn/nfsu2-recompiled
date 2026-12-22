@@ -186,12 +186,19 @@ python ../pcrecomp/tools/cpp/rtti.py        work/SPEED2.analysis.exe --seeds wor
 # 4. Generate function catalog with basic blocks (~5 min)
 python scripts/run_lift.py catalog work/SPEED2.analysis.exe work/seeds_all.json work/catalog.json
 
-# 5. Lift assembly to portable C (~90 s) -> src/recomp/gen/
-python scripts/run_lift.py lift work/SPEED2.analysis.exe work/catalog.json src/recomp/gen
+# 5. Lift assembly to portable C (~3 min) -> src/recomp/gen/. call_effects.py (~3 min) finds what each function's
+#    calls must hand over (narrowed calls: +7.5 % race fps); --hot puts the profile's hot functions in recomp_hot.c
+python scripts/call_effects.py work/SPEED2.analysis.exe work/catalog.json work/call_effects.json
+python scripts/run_lift.py lift work/SPEED2.analysis.exe work/catalog.json src/recomp/gen \
+    --effects work/call_effects.json --hot config/hot.txt
 
 # 6. Build and run native Windows host
 scripts/build.sh
 scripts/run.sh [--fullscreen]
+
+# 7. Optional, +13 % race fps: profile-guided optimisation of recomp_hot.c (an instrumented build, a scripted race
+#    on a COPY of a save, the optimised build; the .pgd stays in build/)
+powershell -File scripts/pgo_train.ps1 -GameRoot "$GAME" -SaveDir <copy of a save>
 ```
 
 ### Windows: launchers, saves and Stream to TV
@@ -266,25 +273,30 @@ window opens behind, as when another app takes the focus while it loads).
 **Speed** (details and measurements: [docs/PERFORMANCE_2026_12_21.md](docs/PERFORMANCE_2026_12_21.md)). Each speed-up
 has an off switch for A/B runs:
 
-| Switch                  | Default | What it does                                                                                |
-| ----------------------- | ------- | ------------------------------------------------------------------------------------------- |
-| `NFSU2_CALL_PATCH=0`    | on      | the sound mixer's calls into lifted code are patched to stubs instead of faulting each time |
-| `NFSU2_MIXER_NATIVE=0`  | on      | the mixer's helpers (0x71F000-0x722000) run as the original code for native callers         |
-| `NFSU2_D3D_DIRECT=0`    | on      | hot device methods, AddRef and Release are called directly, without the bridge              |
-| `NFSU2_D3D_FILTER=0`    | on      | a state call that sets the value already set is not sent again                              |
-| `NFSU2_KEEP=0`          | on      | the machine stays held across short Direct3D and clock calls when no other thread waits     |
-| `NFSU2_KEEP_SLICE_US=n` | 0       | keep it held for up to n µs even when another thread waits (measured slower)                |
-| `NFSU2_KEEP_MIXER=1`    | off     | keep it held across the whole generated mixer (measured slower)                             |
-| `NATIVE32_SPIN=n`       | 64      | pauses a thread spins for the machine before it sleeps (4000: no gain)                      |
-| `NFSU2_DPI_AWARE=0`/`1` | stream  | windows in real pixels; on when streaming (streamed race 43.5 to 52.2 fps), off otherwise   |
+| Switch                   | Default | What it does                                                                                     |
+| ------------------------ | ------- | ------------------------------------------------------------------------------------------------ |
+| `NFSU2_CALL_PATCH=0`     | on      | the sound mixer's calls into lifted code are patched to stubs instead of faulting each time      |
+| `NFSU2_MIXER_NATIVE=0`   | on      | the mixer's helpers (0x71F000-0x722000) run as the original code for native callers              |
+| `NFSU2_D3D_DIRECT_OBJ=0` | on      | state blocks' Capture/Apply and buffers' Lock/Unlock are called directly (race 72.6 to 75.5 fps) |
+| `NFSU2_D3D_DIRECT=0`     | on      | hot device methods, AddRef and Release are called directly, without the bridge                   |
+| `NFSU2_D3D_FILTER=0`     | on      | a state call that sets the value already set is not sent again                                   |
+| `NFSU2_KEEP=0`           | on      | the machine stays held across short Direct3D and clock calls when no other thread waits          |
+| `NFSU2_KEEP_SLICE_US=n`  | 0       | keep it held for up to n µs even when another thread waits (measured slower)                     |
+| `NFSU2_KEEP_MIXER=1`     | off     | keep it held across the whole generated mixer (measured slower)                                  |
+| `NATIVE32_SPIN=n`        | 64      | pauses a thread spins for the machine before it sleeps (4000: no gain)                           |
+| `NFSU2_DPI_AWARE=0`/`1`  | stream  | windows in real pixels; on when streaming (streamed race 43.5 to 52.2 fps), off otherwise        |
+| `NFSU2_TURBO=0`          | on      | `Play NFSU2 Recomp.bat` switches the handheld to Turbo while the game runs (race +9 %)           |
 
 Build options: `NFS_GEN_OPT` (`/O2`), `NFS_EXTRA_DEFS` (the release build uses
-`RECOMP_X87_WINDOW;RECOMP_LOCAL_REGS;RECOMP_MEM_QUAL=`), `NFS_NATIVE_RANGE_AID` (off: `NFSU2_NATIVE_RANGE` then
-does nothing). Measuring: `NFSU2_PERF=1` logs every 5 s (`NFSU2_PERF_SEC`) the frame times (median, p95, p99), the
-native calls by thread, the render thread's waits, the machine lock, threads' CPU and memory; `NFSU2_PERF=2` only the
-frame times (the full aid costs a few per cent itself). `D3D_TRACE=1` adds the Direct3D usage report.
-`NFSU2_PROFILE=1` samples the game thread (`NFSU2_PROFILE_FROM=<ms>` starts later; `NFSU2_PROFILE_LINES=1` adds
-source lines). The log always names failed DirectSound calls and Windows' default sound output and its changes.
+`RECOMP_X87_WINDOW;RECOMP_LOCAL_REGS;RECOMP_MEM_QUAL=`), `NFS_NATIVE_RANGE_AID` (off: `NFSU2_NATIVE_RANGE` then does
+nothing), `NFS_HOT_PGO` (`OFF`/`INSTRUMENT`/`OPTIMIZE`: PGO of `recomp_hot.c`, scripts/pgo_train.ps1),
+`NFS_NARROW_GATE` (off: narrowed calls switchable with `NFSU2_NARROW=lo-hi` and `NFSU2_NARROW_RET=0`, to bisect a
+wrong `call_effects.json` entry). The CRT's `_ftol`/`_ftol2` are native overrides (config/overrides.txt). Measuring:
+`NFSU2_PERF=1` logs every 5 s (`NFSU2_PERF_SEC`) the frame times (median, p95, p99), the native calls by thread, the
+render thread's waits, the machine lock, threads' CPU and memory; `NFSU2_PERF=2` only the frame times (the full aid
+costs a few per cent itself). `D3D_TRACE=1` adds the Direct3D usage report. `NFSU2_PROFILE=1` samples the game thread
+(`NFSU2_PROFILE_FROM=<ms>` starts later; `NFSU2_PROFILE_TOP=N` lists N functions; `NFSU2_PROFILE_LINES=1` adds source
+lines). The log always names failed DirectSound calls and Windows' default sound output and its changes.
 
 The game opening behind another window crashed it while loading the music (sub_0045A4E0 reading 0xBE): its sound
 library hands DirectSound `GetForegroundWindow()` instead of its own window, DirectSound refuses the priority level for
