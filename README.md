@@ -247,6 +247,18 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
 - Tests: `NFSU2_TEST_RESET=<frame>[:<index>]` acts as if a video option was changed at that frame (the index is the
   position in the "resolutions: N offered" log line).
 
+### Windows: anti-aliasing and upscaling
+
+- **FXAA instead of the game's anti-aliasing.** The game's FSAA levels are the driver's multisampling qualities (level
+  2 is about 8 samples here); at 4K it halved the frame rate. When anti-aliasing is on, nothing is multisampled and
+  one FXAA pass smooths the frame (`src/runtime/post_fx.cpp`): 44 fps at 3840x2160 instead of 24.
+  `NFSU2_AA=msaa`: the game's own (`NFSU2_MSAA=<n>` then picks the samples).
+- **FSR 1 upscaling.** When the window is larger than the game's resolution (on the TV: the stream's window fills the
+  display), the frame is scaled up by FSR 1 (EASU, RCAS) instead of Present's bilinear stretch. For 60 fps on a 4K TV
+  choose 1920x1080 in the game's options; 2560x1440 is sharper at about 53 fps. `NFSU2_UPSCALE=0`: as before;
+  `NFSU2_SHARPNESS=<stops>` (0.25); `NFSU2_WINDOW_FILL=1`: a local window fills the screen, upscaled.
+- Measurements and the other switches: `docs/PERFORMANCE_2026_12_22_4K.md`.
+
 ### Windows: controllers, our menu and the start screen
 
 - **Controllers through SDL3.** `SDL3.dll` (3.4.22, 32-bit, downloaded and hash-checked by the build) reads every

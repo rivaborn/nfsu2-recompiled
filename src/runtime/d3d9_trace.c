@@ -304,9 +304,47 @@ static void addref_release_direct(uint32_t fn) {
  * the bridge before. They wait on the GPU at worst, never on a guest thread. Taken from the first buffer of each kind
  * the device creates. NFSU2_D3D_DIRECT=0 or NFSU2_D3D_DIRECT_OBJ=0: off. */
 static uint32_t g_buf_real[4];   /* VB Lock, VB Unlock, IB Lock, IB Unlock */
-static void bshim_vb_lock(void)   { DT_BEGIN; g_eax = ((f5_t)g_buf_real[0])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4)); DT_END(NDEV); g_esp += 24; }
+/* (NFSU2_LOCK_STATS=1: each vertex / index buffer Lock timed, grouped by its flags and the buffer's usage and pool,
+ * logged every 5 s: which locks wait for the GPU) */
+static int g_lock_stats = -1;
+typedef struct { uint32_t key; uint64_t n, slow; double ms, worst; } lockstat_t;
+static lockstat_t g_ls[32];
+static void lock_stat(int ib, uint32_t obj, uint32_t flags, double ms) {
+    uint32_t desc[6] = {0};
+    typedef HRESULT (__stdcall *getdesc_t)(uint32_t, uint32_t *);
+    __try { ((getdesc_t)(*(uint32_t **)(uintptr_t)obj)[13])(obj, desc); } __except (1) { }
+    uint32_t usage = ib ? desc[2] : desc[2], pool = desc[3];   /* (VB and IB descs: Format, Type, Usage, Pool, Size, ...) */
+    uint32_t key = (uint32_t)ib << 31 | (flags & 0x3010u) << 8 | (usage & 0x208u) | (pool & 3u);
+    int i = 0;
+    while (i < 32 && g_ls[i].n && g_ls[i].key != key) i++;
+    if (i == 32) return;
+    g_ls[i].key = key; g_ls[i].n++; g_ls[i].ms += ms; if (ms > 0.1) g_ls[i].slow++; if (ms > g_ls[i].worst) g_ls[i].worst = ms;
+    static DWORD last; DWORD now = GetTickCount();
+    if (!last) last = now;
+    if (now - last < 5000) return;
+    last = now;
+    char line[1500]; int o = 0;
+    for (int k = 0; k < 32 && g_ls[k].n && o < 1400; k++) {
+        uint32_t kk = g_ls[k].key, f = (kk >> 8) & 0x3010u;
+        o += snprintf(line + o, sizeof line - o, " | %s %s%s%s%s pool %u: %llu locks %.2f ms (%llu over 0.1 ms, worst %.2f)",
+                      kk >> 31 ? "IB" : "VB", f & 0x2000 ? "DISCARD" : f & 0x1000 ? "NOOVERWRITE" : f & 0x10 ? "READONLY" : "plain",
+                      kk & 0x200 ? " dynamic" : "", kk & 0x8 ? " writeonly" : "", "", kk & 3u,
+                      (unsigned long long)g_ls[k].n, g_ls[k].ms, (unsigned long long)g_ls[k].slow, g_ls[k].worst);
+    }
+    NFS_LOG(D3D9, "[locks 5 s]%s", line);
+    memset(g_ls, 0, sizeof g_ls);
+}
+static void timed_lock(int ib) {
+    if (g_lock_stats < 0) { const char *e = getenv("NFSU2_LOCK_STATS"); g_lock_stats = e && *e == '1'; }
+    uint32_t obj = SARG(0), flags = SARG(4);
+    LARGE_INTEGER a, b, f;
+    if (g_lock_stats) QueryPerformanceCounter(&a);
+    g_eax = ((f5_t)g_buf_real[2 * ib])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4));
+    if (g_lock_stats) { QueryPerformanceCounter(&b); QueryPerformanceFrequency(&f); lock_stat(ib, obj, flags, (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart); }
+}
+static void bshim_vb_lock(void)   { DT_BEGIN; timed_lock(0); DT_END(NDEV); g_esp += 24; }
 static void bshim_vb_unlock(void) { DT_BEGIN; g_eax = ((f1_t)g_buf_real[1])(SARG(0)); DT_END(NDEV); g_esp += 8; }
-static void bshim_ib_lock(void)   { DT_BEGIN; g_eax = ((f5_t)g_buf_real[2])(SARG(0), SARG(1), SARG(2), SARG(3), SARG(4)); DT_END(NDEV + 1); g_esp += 24; }
+static void bshim_ib_lock(void)   { DT_BEGIN; timed_lock(1); DT_END(NDEV + 1); g_esp += 24; }
 static void bshim_ib_unlock(void) { DT_BEGIN; g_eax = ((f1_t)g_buf_real[3])(SARG(0)); DT_END(NDEV + 1); g_esp += 8; }
 static void buffer_direct(int ib, uint32_t obj) {
     static const recomp_func_t k[4] = { bshim_vb_lock, bshim_vb_unlock, bshim_ib_lock, bshim_ib_unlock };
@@ -478,6 +516,8 @@ static void post(uint32_t fn, const uint32_t *a, uint32_t ret) {
     if (i > 2 && (ret & 0x80000000u) && s_fail[i]++ < 16)
         NFS_LOG(D3D9, "FAILED %s(%08X %08X %08X %08X %08X) -> %08X", k_dev[i], a[1], a[2], a[3], a[4], a[5], ret);
     if (i == D_RESET) NFS_LOG(D3D9, "Reset -> %08X", ret);
+    if (i == 37 && ret == 0) { extern void nfs_gpu_rt(void *, uint32_t, void *); nfs_gpu_rt((void *)(uintptr_t)a[0], a[1], (void *)(uintptr_t)a[2]); }   /* SetRenderTarget (gpu_time.c) */
+    { extern void nfs_gpu_call(const char *, const uint32_t *, uint32_t); nfs_gpu_call(k_dev[i], a, ret); }
     switch (i) {   /* the repeated-state filter: when the device's state may have changed behind it */
     case D_RESET: case D_PRESENT: filter_invalidate(); break;
     case 26: case 27: /* CreateVertexBuffer / CreateIndexBuffer(this, length, usage, fvf|format, pool, out, shared) */
@@ -588,6 +628,38 @@ static void make_stream_window(HWND hwnd, uint32_t *pp) {
             pp[0], pp[1], w, h, x, y);
 }
 
+/* Anti-aliasing. The game asks for D3DMULTISAMPLE_NONMASKABLE with quality = its FSAA level (1 or 2), for the back
+ * buffer and its own multisampled targets; what a quality level means is the driver's (on AMD: more samples each
+ * level). NFSU2_MSAA=<2|4|8>: every such request becomes that many samples, quality 0 (0: anti-aliasing off). The
+ * rewrite is the same for the device and the targets, so their sample counts still match. Unset: unchanged. */
+static int msaa_samples(void) {
+    static int v = -2;
+    if (v == -2) { const char *e = getenv("NFSU2_MSAA"); v = e && *e ? atoi(e) : -1; }
+    return v;
+}
+/* Default (2026-12-22): no multisampling at all; FXAA on the finished frame instead (post_fx.cpp), when the game asked
+ * for anti-aliasing. NFSU2_AA=msaa: the game's request as it was (and NFSU2_MSAA applies). */
+extern int g_nfs_fxaa;
+int nfs_post_aa_mode(void);
+static void msaa_rewrite(uint32_t *type, uint32_t *quality, const char *what) {
+    int s = msaa_samples(), bb = !strcmp(what, "back buffer");
+    if (s < 0 && nfs_post_aa_mode()) {
+        if (bb) g_nfs_fxaa = *type != 0;
+        if (!*type) return;
+        static int n2;
+        if (n2++ < 8) NFS_LOG(D3D9, "anti-aliasing: %s %u/%u -> none, FXAA instead (NFSU2_AA=msaa: the game's)", what, *type, *quality);
+        *type = 0; *quality = 0;
+        return;
+    }
+    if (bb) g_nfs_fxaa = 0;
+    if (s < 0 || !*type) return;
+    uint32_t t0 = *type, q0 = *quality;
+    *type = s >= 2 && s <= 16 ? (uint32_t)s : 0;
+    *quality = 0;
+    static int n;
+    if (n++ < 8) NFS_LOG(D3D9, "anti-aliasing: %s %u/%u -> %u samples (NFSU2_MSAA)", what, t0, q0, *type);
+}
+
 static void make_windowed(uint32_t *pp, uint32_t hwnd_hint) {
     pp[8] = 1;            /* Windowed */
     pp[12] = 0;           /* FullScreen_RefreshRateInHz */
@@ -604,7 +676,9 @@ static void make_windowed(uint32_t *pp, uint32_t hwnd_hint) {
         SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
         AdjustWindowRect(&fr, style, FALSE);
         LONG mw = (wa.right - wa.left) - (fr.right - fr.left), mh = (wa.bottom - wa.top) - (fr.bottom - fr.top);
-        if (mw > 0 && mh > 0 && (r.right > mw || r.bottom > mh)) {
+        /* (NFSU2_WINDOW_FILL=1: larger too, up to the work area: the upscaler (post_fx.cpp) fills it) */
+        const char *fill = getenv("NFSU2_WINDOW_FILL");
+        if (mw > 0 && mh > 0 && (r.right > mw || r.bottom > mh || (fill && *fill == '1'))) {
             double s = (double)mw / r.right < (double)mh / r.bottom ? (double)mw / r.right : (double)mh / r.bottom;
             r.right = (LONG)(r.right * s), r.bottom = (LONG)(r.bottom * s);
         }
@@ -640,7 +714,10 @@ static HRESULT __stdcall hk_reset(void *dev, void *pp) {
     extern void nfs_overlay_reset(int before);
     if (pp) nfs_widescreen_set_resolution(((uint32_t *)pp)[0], ((uint32_t *)pp)[1]);
     if (g_nfs_windowed && pp) make_windowed((uint32_t *)pp, 0);
+    if (pp) msaa_rewrite(&((uint32_t *)pp)[4], &((uint32_t *)pp)[5], "back buffer");
     nfs_overlay_reset(1);
+    { extern void nfs_gpu_reset(void); nfs_gpu_reset(); }
+    { extern void nfs_post_reset(void); nfs_post_reset(); }
     HRESULT hr = g_orig_reset(dev, pp);
     if (hr == 0) nfs_overlay_reset(0);
     if (pp) NFS_LOG(D3D9, "Reset to %ux%u (windowed %u) -> %08X", ((uint32_t *)pp)[0], ((uint32_t *)pp)[1], ((uint32_t *)pp)[8], (unsigned)hr);
@@ -649,8 +726,14 @@ static HRESULT __stdcall hk_reset(void *dev, void *pp) {
 /* Present: the overlay (frame rate, our menu: src/ui/menu.cpp) draws into the frame first */
 typedef HRESULT (__stdcall *present_t)(void *, const RECT *, const RECT *, HWND, const void *);
 static present_t g_orig_present;
+/* the real Present, through the upscaler (post_fx.cpp: when the window is larger than the back buffer) */
+static HRESULT __stdcall post_present(void *dev, const RECT *src, const RECT *dst, HWND w, const void *rgn) {
+    extern HRESULT nfs_post_present(void *, present_t, const RECT *, const RECT *, HWND, const void *);
+    return nfs_post_present(dev, g_orig_present, src, dst, w, rgn);
+}
 static HRESULT __stdcall hk_present(void *dev, const RECT *src, const RECT *dst, HWND w, const void *rgn) {
     extern HRESULT nfs_overlay_present(void *, present_t, const RECT *, const RECT *, HWND, const void *);
+    { extern void nfs_gpu_present(void *); nfs_gpu_present(dev); }   /* (NFSU2_GPU_TIME=1, gpu_time.c) */
     /* (test: NFSU2_TEST_RESET=<frame>[:<resolution 0-5>]: at that frame, as if a video option had been changed in
      * the game's options: its "apply the video settings" flag (0x8709D1, read by 0x5D2850, which resets the device),
      * with the racing resolution index (0x870D1C: 0-5 the game's 640x480 ... 1600x1200, 6 and up the wide sizes, logged as
@@ -664,7 +747,8 @@ static HRESULT __stdcall hk_present(void *dev, const RECT *src, const RECT *dst,
             NFS_LOG(D3D9, "(test) frame %u: video settings changed (resolution index %u)", frames, *(volatile uint32_t *)(uintptr_t)0x870D1Cu);
         }
     }
-    return nfs_overlay_present(dev, g_orig_present, src, dst, w, rgn);
+    { extern void nfs_post_aa(void *); nfs_post_aa(dev); }   /* FXAA, before the overlay draws (post_fx.cpp) */
+    return nfs_overlay_present(dev, post_present, src, dst, w, rgn);
 }
 /* Direct3D 9 puts another function in the device's Present slot after the first frame: the hook goes back in
  * (checked at each EndScene) and calls that one from then on. */
@@ -693,6 +777,7 @@ static void overlay_keep_hooked(uint32_t dev) {
 static HRESULT __stdcall hk_create(void *d3d, UINT ad, UINT type, HWND focus, DWORD flags, void *pp, void **out) {
     if (pp) nfs_widescreen_set_resolution(((uint32_t *)pp)[0], ((uint32_t *)pp)[1]);
     if (g_nfs_windowed && pp) make_windowed((uint32_t *)pp, (uint32_t)(uintptr_t)focus);
+    if (pp) msaa_rewrite(&((uint32_t *)pp)[4], &((uint32_t *)pp)[5], "back buffer");
     HRESULT hr = g_orig_create(d3d, ad, type, focus, flags, pp, out);
     if (hr == 0 && out && *out)
     {
@@ -757,6 +842,8 @@ void nfs_d3d9_hook_object(uint32_t d3d9) {
 
 static void pre(uint32_t fn, uint32_t *a) {
     (void)a;   /* (windowed mode lives in the vtable hooks) */
+    if (g_dev_vt[0] && (fn == g_dev_vt[D_CREATERT] || fn == g_dev_vt[D_CREATEDS]))   /* (this, w, h, fmt, type, quality, ...) */
+        msaa_rewrite(&a[4], &a[5], fn == g_dev_vt[D_CREATERT] ? "render target" : "depth surface");
     if (g_nfs_perf) nfs_perf_pre(fn, a);
 }
 

@@ -7,10 +7,15 @@ folders work: the docstring of `tools_index.py` and `knowledge/general/04-writin
 
 | Script             | Purpose                                                                                                   | Used for                                                                                                   |
 | ------------------ | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `gpu_race.ps1`     | one driving race (perf_race.ps1) with temporary game settings, sampling the GPU's 3D engine use from      | the 4K round, 2026-12-22 (about thirty runs: every table in docs/PERFORMANCE_2026_12_22_4K.md)             |
 | `perf_ab.ps1`      | interleaved A/B of two settings in the race (A B B A per pair), each run summarised; for a switch         | the race speed work, 2026-12-21 (D3D_DIRECT, the x87 window, local registers, D3D_FILTER, the native-range |
 | `perf_race.ps1`    | run the recompiled game into a race on a scripted route with the frame-time aid on, stop it after a time, | the race speed work, 2026-12-21 (about sixty runs: every A/B in docs/PERFORMANCE_2026_12_21.md)            |
 | `perf_summary.ps1` | summarise one perf_race.ps1 run: average fps over the last six 5-second windows (the race), their range,  | the race speed work, 2026-12-21 (every A/B line in docs/PERFORMANCE_2026_12_21.md)                         |
 
+- **`gpu_race.ps1`**: `gpu_race.ps1 -Tag <name> -GameRoot <folder with SPEED2.EXE> -SaveDir <a COPY of a test save, never the`
+  - inputs: the build, the installed game (read only), a test save copy
+  - outputs: <OutDir>\<Tag>\err.txt (perf_race.ps1's log) and the summary line on stdout
+  - found: windows-decompile-and-recompile/15-performance-optimization.md "High resolutions: multisampling, FXAA and FSR 1"
 - **`perf_ab.ps1`**: `perf_ab.ps1 -Name <label> -GameRoot <folder with SPEED2.EXE> -SaveDir <test save COPY> [-Pairs 2]`
   - outputs: one perf_race.ps1 folder per run, <Name>_<pair><A|B>
   - found: windows-decompile-and-recompile/15-performance-optimization.md "How to measure"

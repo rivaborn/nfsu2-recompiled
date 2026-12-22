@@ -68,7 +68,8 @@ add_executable(NFSU2-Recompiled
   src/host/main.c
   src/host/profiler.c
   src/runtime/nfs_runtime.c
-  src/runtime/overrides.c src/runtime/widescreen.c src/runtime/resolutions.c
+  src/runtime/overrides.c src/runtime/widescreen.c src/runtime/resolutions.c src/runtime/gpu_time.c
+  src/runtime/post_fx.cpp
   src/runtime/widescreen.c
   src/runtime/d3d9_trace.c
   src/runtime/perf.c
@@ -109,7 +110,7 @@ target_include_directories(NFSU2-Recompiled PRIVATE ${COMMON_INC} "${CMAKE_SOURC
 target_compile_options(NFSU2-Recompiled PRIVATE /W3 /Zi)
 set_source_files_properties(src/host/main.c src/runtime/nfs_runtime.c src/runtime/overrides.c src/runtime/widescreen.c
   src/runtime/resolutions.c src/shims/win32_shims.c src/platform/nfs_log.c PROPERTIES COMPILE_OPTIONS /O2)
-set_source_files_properties(src/ui/menu.cpp src/ui/option_rows.cpp third_party/imgui/imgui.cpp
+set_source_files_properties(src/ui/menu.cpp src/ui/option_rows.cpp src/runtime/post_fx.cpp third_party/imgui/imgui.cpp
   third_party/imgui/imgui_draw.cpp third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
   third_party/imgui/imgui_demo.cpp third_party/imgui/backends/imgui_impl_dx9.cpp PROPERTIES COMPILE_OPTIONS "/O2;/EHsc")
 # Base away from the guest image (0x400000-0x932000), no ASLR for a stable

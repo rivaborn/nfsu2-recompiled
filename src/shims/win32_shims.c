@@ -346,12 +346,33 @@ static void shim_RegOpenKeyExA(void) {
 }
 
 
+/* (test: NFSU2_REG_OVERRIDE=name=value,...: the game reads these values instead of the registry's, and does not write
+ * them, so a run changes no player setting; g_RacingResolution takes WxH, others a number. Example:
+ * NFSU2_REG_OVERRIDE=g_RacingResolution=1024x768,g_FSAALevel=0) */
+static int reg_override(const char *name, uint32_t *v) {
+    const char *e = getenv("NFSU2_REG_OVERRIDE");
+    size_t n = name ? strlen(name) : 0;
+    if (!e || !n) return 0;
+    for (const char *s = e; *s; ) {
+        const char *c = strchr(s, ','); size_t len = c ? (size_t)(c - s) : strlen(s);
+        if (len > n && s[n] == '=' && !_strnicmp(s, name, n)) {
+            unsigned w = 0, h = 0;
+            if (sscanf(s + n + 1, "%ux%u", &w, &h) == 2) *v = 0x80000000u | (w << 16) | (h & 0xFFFFu);
+            else *v = (uint32_t)strtoul(s + n + 1, NULL, 0);
+            return 1;
+        }
+        s += len + (c ? 1 : 0);
+    }
+    return 0;
+}
+
 /* The resolution is saved as its size, not an index (resolutions.c: the list changes with the displays) */
 /* LONG RegSetValueExA(HKEY, LPCSTR name, DWORD, DWORD type, const BYTE *data, DWORD size) */
 static void shim_RegSetValueExA(void) {
     extern uint32_t nfs_res_pack(uint32_t);
     const char *name = (const char *)(uintptr_t)ARG(1); const BYTE *data = (const BYTE *)(uintptr_t)ARG(4);
     uint32_t v;
+    if (reg_override(name, &v)) { RET(ERROR_SUCCESS, 6); return; }   /* (a test value: not saved) */
     if (name && !_stricmp(name, "g_RacingResolution") && data && ARG(5) == 4) {
         memcpy(&v, data, 4); v = nfs_res_pack(v); data = (const BYTE *)&v;
     }
@@ -364,6 +385,12 @@ static void shim_RegQueryValueExA(void) {
     const char *name = (const char *)(uintptr_t)ARG(1); BYTE *data = (BYTE *)(uintptr_t)ARG(4);
     DWORD *size = (DWORD *)(uintptr_t)ARG(5);
     LONG r = RegQueryValueExA((HKEY)(uintptr_t)ARG(0), name, (LPDWORD)(uintptr_t)ARG(2), (LPDWORD)(uintptr_t)ARG(3), data, size);
+    {   uint32_t ov;
+        if (data && size && *size >= 4 && reg_override(name, &ov)) {
+            memcpy(data, &ov, 4); *size = 4; r = ERROR_SUCCESS;
+            NFS_LOG(BOOT, "settings: (test) %s = 0x%X from NFSU2_REG_OVERRIDE (not saved)", name, ov);
+        }
+    }
     if (r == ERROR_SUCCESS && name && !_stricmp(name, "g_RacingResolution") && data && size && *size == 4) {
         uint32_t v; memcpy(&v, data, 4);
         uint32_t i = nfs_res_unpack(v);
