@@ -184,6 +184,44 @@ static void ui_context(void) {
 static uint32_t g_pad_prev;
 static char g_pad_names[8][48];
 static int g_pad_count;
+// nfs_pad_menu_state, plus the test presses of NFSU2_MENU_PAD (both the closed menu's check and our screens read it)
+static int menu_pad_state(uint32_t *buttons, int *lx, int *ly, char (*names)[48], int max) {
+    int count = nfs_pad_menu_state(buttons, lx, ly, names, max);
+    // (test: NFSU2_MENU_PAD=<button>@<ms>,... holds a pad button for 150 ms, ms from the first read; buttons a b x y
+    // lb rb back start up down left right guide)
+    static const char *e = getenv("NFSU2_MENU_PAD");
+    static DWORD t0;
+    static uint32_t logged;
+    if (!e || !*e) return count;
+    if (!t0) t0 = GetTickCount();
+    static const struct { const char *name; uint32_t bit; } keys[] = {
+        {"a", P_A}, {"b", P_B}, {"x", P_X}, {"y", P_Y}, {"lb", P_LB}, {"rb", P_RB}, {"back", P_BACK},
+        {"start", P_START}, {"up", P_UP}, {"down", P_DOWN}, {"left", P_LEFT}, {"right", P_RIGHT}, {"guide", P_GUIDE}};
+    DWORD now = GetTickCount() - t0;
+    int idx = 0;
+    for (const char *q = e; q && *q; idx++) {
+        const char *at = strchr(q, '@');
+        if (!at) break;
+        DWORD ms = (DWORD)atoi(at + 1);
+        for (const auto &k : keys)
+            if ((size_t)(at - q) == strlen(k.name) && !_strnicmp(q, k.name, at - q) && now >= ms && now < ms + 150) {
+                *buttons |= k.bit;
+                if (idx < 32 && !(logged & (1u << idx))) {
+                    logged |= 1u << idx;
+                    ImGuiContext *g = ImGui::GetCurrentContext();
+                    NFS_LOG(BOOT, "menu: (test) pad %s at %lu ms (nav id %08X in \"%s\", cursor %s, active id %08X, "
+                            "A owner %08X)", k.name, (unsigned long)now, g ? g->NavId : 0,
+                            g && g->NavWindow ? g->NavWindow->Name : "-", g && g->NavCursorVisible ? "shown" : "hidden",
+                            g ? g->ActiveId : 0,
+                            g ? ImGui::GetKeyOwnerData(g, ImGuiKey_GamepadFaceDown)->OwnerCurr : 0);
+                }
+            }
+        q = strchr(at, ',');
+        if (q) q++;
+    }
+    return count;
+}
+
 static uint32_t feed_input(ImGuiIO &io) {
     EnterCriticalSection(&g_q_lock);
     std::vector<QEvent> ev;
@@ -197,7 +235,7 @@ static uint32_t feed_input(ImGuiIO &io) {
     }
     uint32_t b = 0;
     int lx = 0, ly = 0;
-    g_pad_count = nfs_pad_menu_state(&b, &lx, &ly, g_pad_names, 8);
+    g_pad_count = menu_pad_state(&b, &lx, &ly, g_pad_names, 8);
     static const struct { uint32_t bit; ImGuiKey key; } map[] = {
         {P_A, ImGuiKey_GamepadFaceDown}, {P_B, ImGuiKey_GamepadFaceRight}, {P_X, ImGuiKey_GamepadFaceLeft},
         {P_Y, ImGuiKey_GamepadFaceUp}, {P_LB, ImGuiKey_GamepadL1}, {P_RB, ImGuiKey_GamepadR1},
@@ -343,15 +381,18 @@ static void quit_now(void) {
 
 static void tab_quit(float scale) {
     static bool ask;
-    if (ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false))) ask = false;
+    // (the rows change under the selection: it moves to the new first row, "Yes" or "Quit to Desktop", or A would
+    // select nothing until a D-pad move)
+    if (ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        ask = false, opt_focus_first_next();
     const char *d = "Closes the game. Progress since the game last saved is lost (it saves after each race).";
     opt_begin("##quit", scale);
     opt_section("Quit");
     if (!ask) {
-        if (opt_action("Quit to Desktop", "", d)) ask = true;
+        if (opt_action("Quit to Desktop", "", d)) ask = true, opt_focus_first_next();
     } else {
         if (opt_action("Yes, quit to Desktop", "", d)) quit_now();
-        if (opt_action("Cancel", "", "Back to the menu.")) ask = false;
+        if (opt_action("Cancel", "", "Back to the menu.")) ask = false, opt_focus_first_next();
     }
     opt_end();
 }
@@ -606,9 +647,20 @@ static void save_backbuffer_bmp(IDirect3DDevice9 *dev, const char *path) {
     bb->Release();
 }
 
+// The start screen and the menu share one ImGui context, and each ends in the frame of the press that ends it (A on
+// PLAY, B or the Home button here): ImGui never sees that button let go, so the next screen's first press of it is
+// a "down" for a button already down, and does nothing (the first A in the menu after PLAY was lost). Every switch
+// starts from no buttons held.
+static void ui_clear_input(void) {
+    if (!ImGui::GetCurrentContext()) return;
+    ImGui::GetIO().ClearEventsQueue();
+    ImGui::GetIO().ClearInputKeys();
+}
+
 static void set_open(bool open) {
     if (open == (g_open != 0)) return;
     InterlockedExchange(&g_open, open);
+    ui_clear_input();
     nfs_pad_set_menu_open(open);
     NFS_LOG(BOOT, "menu: %s", open ? "opened (the game waits)" : "closed (back to the game)");
     nfs_dinput_menu(open);
@@ -653,7 +705,7 @@ extern "C" HRESULT nfs_overlay_present(IDirect3DDevice9 *dev, present_fn orig, c
     // (the controller, Back + Start or Guide: polled here, every frame; F1: the window procedure's request)
     uint32_t b = 0;
     int lx, ly;
-    nfs_pad_menu_state(&b, &lx, &ly, NULL, 0);
+    menu_pad_state(&b, &lx, &ly, NULL, 0);
     bool toggle = pad_toggle(b) || InterlockedExchange(&g_toggle_req, 0) || (test_open && frames == (unsigned)test_open);
     g_pad_prev = b;
     if (toggle) set_open(true);
@@ -722,6 +774,14 @@ extern "C" HRESULT nfs_overlay_present(IDirect3DDevice9 *dev, present_fn orig, c
         ImGui::Render();
         render_into_backbuffer(dev);
         if (shot && menu_frames == 20) save_backbuffer_bmp(dev, shot);
+        {   // (test: NFSU2_MENU_SHOT_EVERY=<frames> with NFSU2_MENU_SHOT=<path>: also <path>_<frame>.bmp every n frames)
+            static int every = env_int("NFSU2_MENU_SHOT_EVERY");
+            if (shot && every > 0 && menu_frames % (unsigned)every == 0) {
+                char f[MAX_PATH];
+                snprintf(f, sizeof f, "%s_%04u.bmp", shot, menu_frames);
+                save_backbuffer_bmp(dev, f);
+            }
+        }
         hr = orig(dev, NULL, NULL, NULL, NULL);
         menu_frames++;
         if (close_now) set_open(false);
@@ -961,6 +1021,11 @@ extern "C" void nfs_start_screen(int skip) {
     int frames = 0;
     DWORD display_checked = 0;
     bool test_resized = false;
+    {   // (a button already held, such as the Launcher's A that started the game, is not a press here)
+        uint32_t held = 0; int lx, ly;
+        nfs_pad_menu_state(&held, &lx, &ly, NULL, 0);
+        g_pad_prev = held;
+    }
     while (!play) {
         MSG m;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
@@ -1056,8 +1121,11 @@ extern "C" void nfs_start_screen(int skip) {
                     play = true;
                 }
             } else {
+                // (focus set from code must also show ImGui's nav cursor: A / Enter activate nothing while it is
+                // hidden, and menu_item highlights the focused row anyway, so PLAY looked chosen and A did nothing
+                // until a D-pad move showed the cursor)
                 if (first || refocus_settings) {
-                    if (!refocus_settings) ImGui::SetKeyboardFocusHere();
+                    if (!refocus_settings) ImGui::SetKeyboardFocusHere(), ImGui::SetNavCursorVisible(true);
                     first = false;
                 }
                 if (menu_item("PLAY", s)) {
@@ -1066,7 +1134,7 @@ extern "C" void nfs_start_screen(int skip) {
                 }
                 if (menu_tip(s, ds)) go = true;
                 ImGui::SetCursorPosX(x0);
-                if (refocus_settings) ImGui::SetKeyboardFocusHere(), refocus_settings = false;
+                if (refocus_settings) ImGui::SetKeyboardFocusHere(), ImGui::SetNavCursorVisible(true), refocus_settings = false;
                 if (menu_item("SETTINGS", s)) { page = SETTINGS; g_focus_tab = 0, g_focus_frames = 0; }
                 ImGui::SetCursorPosX(x0);
                 if (menu_item("QUIT", s)) InterlockedExchange(&g_ss_quit, 1);
@@ -1135,6 +1203,7 @@ extern "C" void nfs_start_screen(int skip) {
         nfs_log_flush();
         ExitProcess(0);
     }
+    ui_clear_input();               // (nor our menu's first A: ui_clear_input)
     nfs_pad_hold_until_release();   // (the A that chose PLAY doesn't reach the game's first screen)
     NFS_LOG(BOOT, "start screen: PLAY");
 }

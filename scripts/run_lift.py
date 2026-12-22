@@ -111,11 +111,14 @@ def cmd_lift(exe, catalog, outdir, split=400, names_path=None, prefix="", effect
     if names_path and os.path.exists(names_path):
         names = {int(k, 16): v for k, v in json.load(open(names_path)).items()}
     cfg = os.path.join(HERE, "..", "config")
-    overrides = read_va_list(os.path.join(cfg, "overrides.txt"))
     excluded = read_va_list(os.path.join(cfg, "exclude.txt"))
     # Each SPEED2.EXE build has its own hook sites (config/hooks-<build>.txt);
     # NFSU2_EXE_BUILD selects one, the documented build uses hooks.txt.
     build = os.environ.get("NFSU2_EXE_BUILD", "")
+    # overrides.txt is for every build; overrides-<build>.txt (overrides-default.txt: the documented build) adds
+    # those at addresses of one build only
+    overrides = read_va_list(os.path.join(cfg, "overrides.txt"))
+    overrides.update(read_va_list(os.path.join(cfg, f"overrides-{build or 'default'}.txt")))
     hooks = read_va_list(os.path.join(cfg, f"hooks-{build}.txt" if build else "hooks.txt"))
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True

@@ -80,13 +80,15 @@ static HRESULT STDMETHODCALLTYPE propchg(IMMNotificationClient *s, LPCWSTR id, c
 static IMMNotificationClientVtbl g_vt = { qi, addref, release, state, added, removed, defchg, propchg };
 static IMMNotificationClient g_client = { &g_vt };
 
-/* This process's volume and mute in Windows' volume mixer, on the default output. Windows keeps them per exe and per
- * device across runs: a mute set once (a mixer click, a mute key while the game ran) silences every later run on
- * that device, and nothing in the game fails. Returns 1 if a session of this process was found. */
-static int check_mixer(void) {
-    IMMDevice *d = NULL; IAudioSessionManager2 *m = NULL; IAudioSessionEnumerator *en = NULL;
+/* This process's volume and mute in Windows' volume mixer, on every active output. Windows keeps them per exe and
+ * per device across runs: a mute set once (a mixer click, a mute key while the game ran, on the Steam Streaming
+ * Speakers while streamed) silences every later run on that device, and nothing in the game fails. Found twice by
+ * a player as "no sound" (2026-12-21 on the speakers, 2026-12-22 on the streaming device), so a mute is lifted:
+ * the game has its own volume settings. NFSU2_KEEP_MUTE=1 leaves it. A low volume is only reported.
+ * Returns 1 if a session of this process was found. */
+static int check_device(IMMDevice *d) {
+    IAudioSessionManager2 *m = NULL; IAudioSessionEnumerator *en = NULL;
     int found = 0, n = 0; char name[256] = "?";
-    if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(g_en, eRender, eConsole, &d))) return 0;
     { LPWSTR id = NULL; if (SUCCEEDED(IMMDevice_GetId(d, &id))) { dev_name(id, name, sizeof name); CoTaskMemFree(id); } }
     if (SUCCEEDED(IMMDevice_Activate(d, &IID_SessMgr2, CLSCTX_ALL, NULL, (void **)&m)) &&
         SUCCEEDED(IAudioSessionManager2_GetSessionEnumerator(m, &en)) && SUCCEEDED(IAudioSessionEnumerator_GetCount(en, &n))) {
@@ -98,6 +100,14 @@ static int check_mixer(void) {
                     SUCCEEDED(IAudioSessionControl_QueryInterface(c, &IID_SimpleVol, (void **)&v))) {
                     float vol = 1; BOOL mute = FALSE;
                     ISimpleAudioVolume_GetMasterVolume(v, &vol); ISimpleAudioVolume_GetMute(v, &mute);
+                    const char *keep = getenv("NFSU2_KEEP_MUTE");
+                    if (mute && !(keep && *keep == '1')) {
+                        HRESULT hr = ISimpleAudioVolume_SetMute(v, FALSE, NULL);
+                        NFS_LOG(BOOT, "sound output: Windows' volume mixer had this game MUTED on \"%s\" (kept per device "
+                                "across runs): %s (NFSU2_KEEP_MUTE=1 leaves it)", name,
+                                SUCCEEDED(hr) ? "unmuted" : "unmuting FAILED");
+                        if (SUCCEEDED(hr)) mute = FALSE;
+                    }
                     if (mute || vol < 0.05f)
                         NFS_LOG(BOOT, "sound output: WARNING: Windows' volume mixer has this game %s on \"%s\" (volume %.0f %%): "
                                 "no sound there. Unmute NFSU2-Recompiled in the volume mixer (it is kept per device across runs)",
@@ -113,7 +123,18 @@ static int check_mixer(void) {
     }
     if (en) IAudioSessionEnumerator_Release(en);
     if (m) IAudioSessionManager2_Release(m);
-    IMMDevice_Release(d);
+    return found;
+}
+
+static int check_mixer(void) {
+    IMMDeviceCollection *all = NULL; UINT n = 0; int found = 0;
+    if (FAILED(IMMDeviceEnumerator_EnumAudioEndpoints(g_en, eRender, DEVICE_STATE_ACTIVE, &all))) return 0;
+    IMMDeviceCollection_GetCount(all, &n);
+    for (UINT i = 0; i < n; i++) {
+        IMMDevice *d = NULL;
+        if (SUCCEEDED(IMMDeviceCollection_Item(all, i, &d))) { found |= check_device(d); IMMDevice_Release(d); }
+    }
+    IMMDeviceCollection_Release(all);
     return found;
 }
 

@@ -1,0 +1,8 @@
+# Overrides at addresses of the documented SPEED2.EXE only (README "Tested Game Build"): run_lift.py adds this file
+# to overrides.txt when NFSU2_EXE_BUILD is unset; another build has its own config/overrides-<build>.txt.
+# The resolution option with wide sizes up to 4K: src/runtime/resolutions.c (with the hook at 0x005BE845, hooks.txt).
+# VA        reason
+0x005BF610  resolution index -> size: a list with wide sizes up to 4K (resolutions.c)
+0x0049B600  resolution option left / right: steps through that list in size order
+0x0049B690  resolution option label: "WxH" of any entry
+0x005BE690  hardware clamps of the options: the same 24, the resolution checked against that list

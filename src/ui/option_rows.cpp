@@ -24,15 +24,16 @@ static const ImU32 kGold = IM_COL32(236, 194, 84, 255);
 static bool g_next_disabled;
 void opt_disable_next(void) { g_next_disabled = true; }
 static int g_indent;
-static bool g_focus_req, g_take_first;  // (opt_focus_first: requested / this page's first row takes it)
+static bool g_focus_req, g_focus_next, g_take_first;  // (opt_focus_first / _next: requested / the first row takes it)
 void opt_focus_first(bool on) { g_focus_req = on; }
+void opt_focus_first_next(void) { g_focus_next = true; }
 static bool g_held;  // the last row's left / right has been held a while (steppers go faster)
 void opt_indent(int step) { g_indent = g_indent + step < 0 ? 0 : g_indent + step; }
 
 void opt_begin(const char *id, float scale) {
     g_scale = scale;
-    g_take_first = g_focus_req;
-    g_focus_req = false;
+    g_take_first = g_focus_req || g_focus_next;
+    g_focus_req = g_focus_next = false;
     if (g_take_first) ImGui::NavMoveRequestCancel();  // (this frame's Down goes to the first row instead)
     g_indent = 0;
     g_desc_hover.clear(), g_desc_focus.clear(), g_desc_first_vis.clear();

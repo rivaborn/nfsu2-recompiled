@@ -292,6 +292,88 @@ static void shim_CreateFileA(void) {
 }
 
 
+/* ---- the game's settings: in the player's registry, not the machine's ----
+ * The game keeps its options (resolution, detail levels) in HKLM\Software\EA Games\Need for Speed Underground 2,
+ * which its installer created and a player without administrator rights can only read (BUILTIN\Users: ReadKey):
+ * every change was lost at the next start. The original SPEED2.EXE was redirected by Windows (UAC virtualization of
+ * a 32-bit program without a manifest); this exe has a manifest. So the key is HKCU's, seeded once from HKLM (the
+ * install path, the detail levels). NFSU2_SETTINGS_HKLM=1: the machine's key, as before. (2026-12-22) */
+static const char k_game_key[] = "Software\\EA Games\\Need for Speed Underground 2";
+static int game_key(uint32_t root, const char *sub) {
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("NFSU2_SETTINGS_HKLM"); off = e && *e == '1'; }
+    return !off && root == (uint32_t)(uintptr_t)HKEY_LOCAL_MACHINE && sub && !_stricmp(sub, k_game_key);
+}
+/* the player's copy, created and seeded from HKLM the first time */
+static LONG user_key(REGSAM sam, HKEY *out) {
+    DWORD disp = 0;
+    LONG r = RegCreateKeyExA(HKEY_CURRENT_USER, k_game_key, 0, NULL, 0, sam | KEY_WRITE | KEY_READ, NULL, out, &disp);
+    if (r == ERROR_SUCCESS && disp == REG_CREATED_NEW_KEY) {
+        HKEY src;
+        LONG c = RegOpenKeyExA(HKEY_LOCAL_MACHINE, k_game_key, 0, KEY_READ, &src);
+        if (c == ERROR_SUCCESS) {   /* (values one by one: RegCopyTreeA is refused, 5, on the read-only key) */
+            char name[256]; BYTE data[2048]; DWORD n, sz, type, i, copied = 0;
+            for (i = 0;; i++) {
+                n = sizeof name, sz = sizeof data;
+                if (RegEnumValueA(src, i, name, &n, NULL, &type, data, &sz) != ERROR_SUCCESS) break;
+                if (RegSetValueExA(*out, name, 0, type, data, sz) == ERROR_SUCCESS) copied++;
+            }
+            RegCloseKey(src);
+            c = (LONG)copied;
+        }
+        NFS_LOG(BOOT, "settings: the game's options are kept in HKCU\\%s, %ld values copied from HKLM (NFSU2_SETTINGS_HKLM=1: HKLM)", k_game_key, c);
+    }
+    return r;
+}
+/* LONG RegCreateKeyA(HKEY, LPCSTR, PHKEY) */
+static void shim_RegCreateKeyA(void) {
+    const char *sub = (const char *)(uintptr_t)ARG(1); HKEY *out = (HKEY *)(uintptr_t)ARG(2);
+    LONG r = game_key(ARG(0), sub) ? user_key(0, out) : RegCreateKeyA((HKEY)(uintptr_t)ARG(0), sub, out);
+    RET((uint32_t)r, 3);
+}
+/* LONG RegOpenKeyA(HKEY, LPCSTR, PHKEY) */
+static void shim_RegOpenKeyA(void) {
+    const char *sub = (const char *)(uintptr_t)ARG(1); HKEY *out = (HKEY *)(uintptr_t)ARG(2);
+    LONG r = game_key(ARG(0), sub) ? user_key(0, out) : RegOpenKeyA((HKEY)(uintptr_t)ARG(0), sub, out);
+    RET((uint32_t)r, 3);
+}
+/* LONG RegOpenKeyExA(HKEY, LPCSTR, DWORD options, REGSAM, PHKEY) */
+static void shim_RegOpenKeyExA(void) {
+    const char *sub = (const char *)(uintptr_t)ARG(1); HKEY *out = (HKEY *)(uintptr_t)ARG(4);
+    LONG r = game_key(ARG(0), sub) ? user_key((REGSAM)ARG(3), out)
+                                   : RegOpenKeyExA((HKEY)(uintptr_t)ARG(0), sub, ARG(2), (REGSAM)ARG(3), out);
+    RET((uint32_t)r, 5);
+}
+
+
+/* The resolution is saved as its size, not an index (resolutions.c: the list changes with the displays) */
+/* LONG RegSetValueExA(HKEY, LPCSTR name, DWORD, DWORD type, const BYTE *data, DWORD size) */
+static void shim_RegSetValueExA(void) {
+    extern uint32_t nfs_res_pack(uint32_t);
+    const char *name = (const char *)(uintptr_t)ARG(1); const BYTE *data = (const BYTE *)(uintptr_t)ARG(4);
+    uint32_t v;
+    if (name && !_stricmp(name, "g_RacingResolution") && data && ARG(5) == 4) {
+        memcpy(&v, data, 4); v = nfs_res_pack(v); data = (const BYTE *)&v;
+    }
+    LONG r = RegSetValueExA((HKEY)(uintptr_t)ARG(0), name, ARG(2), ARG(3), data, ARG(5));
+    RET((uint32_t)r, 6);
+}
+/* LONG RegQueryValueExA(HKEY, LPCSTR name, LPDWORD, LPDWORD type, LPBYTE data, LPDWORD size) */
+static void shim_RegQueryValueExA(void) {
+    extern uint32_t nfs_res_unpack(uint32_t);
+    const char *name = (const char *)(uintptr_t)ARG(1); BYTE *data = (BYTE *)(uintptr_t)ARG(4);
+    DWORD *size = (DWORD *)(uintptr_t)ARG(5);
+    LONG r = RegQueryValueExA((HKEY)(uintptr_t)ARG(0), name, (LPDWORD)(uintptr_t)ARG(2), (LPDWORD)(uintptr_t)ARG(3), data, size);
+    if (r == ERROR_SUCCESS && name && !_stricmp(name, "g_RacingResolution") && data && size && *size == 4) {
+        uint32_t v; memcpy(&v, data, 4);
+        uint32_t i = nfs_res_unpack(v);
+        if (i != v) NFS_LOG(BOOT, "settings: resolution %ux%u (saved as 0x%08X) is index %u", (v >> 16) & 0x7FFF, v & 0xFFFF, v, i);
+        memcpy(data, &i, 4);
+    }
+    RET((uint32_t)r, 6);
+}
+
+
 /* IDirect3D9 *Direct3DCreate9(UINT sdk) -- real call, then the vtable hooks
  * (windowed mode) are installed on the returned object. A shim rather than a
  * bridge post-hook so it also runs when the guest executes natively. */
@@ -320,5 +402,10 @@ native32_shim_t g_nfs_shims[] = {
     { "Direct3DCreate9", shim_Direct3DCreate9 },
     { "SHGetFolderPathA", shim_SHGetFolderPathA },
     { "ExitProcess", shim_ExitProcess },
+    { "RegCreateKeyA", shim_RegCreateKeyA },
+    { "RegOpenKeyA", shim_RegOpenKeyA },
+    { "RegOpenKeyExA", shim_RegOpenKeyExA },
+    { "RegSetValueExA", shim_RegSetValueExA },
+    { "RegQueryValueExA", shim_RegQueryValueExA },
 };
 int g_nfs_nshims = sizeof g_nfs_shims / sizeof g_nfs_shims[0];

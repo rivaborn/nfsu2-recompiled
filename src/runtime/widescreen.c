@@ -156,6 +156,7 @@ static void set_esp_float(uint32_t offset, float value) { wrf(g_esp + offset, va
 void recomp_hook(uint32_t va) {
     int site = 0;
     while (site < SITE_COUNT && k_sites[site] != va) ++site;
+    if (va == 0x005BE845u) { extern void nfs_res_clamp_hook(void); nfs_res_clamp_hook(); return; }   /* (resolutions.c) */
     if (!s_enabled && site != FRAME_TIME) return;
     { static int trace = -1; static uint32_t seen[SITE_COUNT]; static int count;
       if (trace < 0) trace = getenv("NFSU2_WS_TRACE") != NULL;   /* first hit of each site */

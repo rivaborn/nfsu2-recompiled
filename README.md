@@ -224,8 +224,28 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
   keeps the controller while another app has the focus, and the pointer is hidden over it. Quitting ends a stream the
   game started; one already on is left on. `LARECOMP_STREAM_BLANK=1` blanks the PC's screens,
   `LARECOMP_HIDE_CURSOR=0` keeps the pointer, `LARECOMP_BACKGROUND_PAD=0` gives controllers back to the focused app.
-  The game keeps its own resolution, stretched to the display: choose a 16:9 one for a TV. Code: `src/runtime/stream.c`
+  The game's picture is drawn at its own resolution and stretched to the display: choose a 16:9 one for a TV
+  (Options > Display > Resolution, see "Resolutions and the game's options" below). Code: `src/runtime/stream.c`
   (ported from nxrecomp's `runtime/stream.c`, without its HDR check: the game renders SDR through Direct3D 9).
+
+### Windows: resolutions and the game's options
+
+- **Resolutions up to 4K.** Options > Display > Resolution offers the game's six sizes (640x480 ... 1600x1200),
+  16:9 and 16:10 sizes up to 3840x2160, and each display's own size, in size order (`src/runtime/resolutions.c`,
+  after the resolution part of ThirteenAG's NFSUnderground2 FusionFix; the game's functions at 0x5BF610, 0x49B600,
+  0x49B690 and 0x5BE690 are overridden, `config/overrides-default.txt`). The picture is drawn at that size and
+  stretched to the window; a window larger than the screen is shrunk to fit. `NFSU2_WIDE_RES=0`: the game's six.
+  Windowed, every size is offered whatever the display lists (`NFSU2_ALL_MODES=0`: the display's own list).
+- **Options are saved for the player.** The game keeps them in HKLM, which a standard user can only read; they go to
+  `HKCU\Software\EA Games\Need for Speed Underground 2`, copied once from HKLM (`NFSU2_SETTINGS_HKLM=1`: HKLM). The
+  resolution is saved as its size (`0x80000000 | w << 16 | h`), not as an index.
+- **Changing a video option** (resolution, Level Of Detail) resets the Direct3D device; our windowed rewrite of
+  `Reset` is put back each frame, because Direct3D replaces it in the device's table (`NFSU2_RESET_REHOOK=0` brings
+  the old crash back).
+- **Sound unmuted.** At start the game unmutes its own session in Windows' volume mixer on every output, where a mute
+  is kept per program and device across runs (`NFSU2_KEEP_MUTE=1` leaves it).
+- Tests: `NFSU2_TEST_RESET=<frame>[:<index>]` acts as if a video option was changed at that frame (the index is the
+  position in the "resolutions: N offered" log line).
 
 ### Windows: controllers, our menu and the start screen
 
@@ -267,7 +287,9 @@ Off switches for diagnosis: `NFSU2_SDL_PAD=0` (DirectInput only), `NFSU2_OVERLAY
 DSBCAPS_GLOBALFOCUS). Tests: `NFSU2_MENU_OPEN=<frames>` / `NFSU2_MENU_CLOSE=<frames>` / `NFSU2_MENU_SHOT=<file.bmp>`,
 `NFSU2_START_SHOT=<file.bmp>` (frame 30), `NFSU2_START_RESIZE=<frame>` (the start screen acts as if the display
 became half its size then), `NFSU2_SHOT_AT=<ms,...>` with `NFSU2_SHOT_PREFIX`, `NFSU2_PAD_KEYS=start@ms,back@ms`,
-`NFSU2_PAD_INJECT=<button>@<ms>`, `NFSU2_TAP=<appdata>@<ms>[+<holdms>],...` (up to 64; `01@100000+85000` holds Throttle), `NFSU2_TEST_START_BEHIND=1` (the game's
+`NFSU2_PAD_INJECT=<button>@<ms>`, `NFSU2_MENU_PAD=<button>@<ms>,...` (our menu's and start screen's controller
+buttons: a b x y lb rb back start up down left right guide, each held 150 ms, logged with ImGui's navigation state),
+`NFSU2_MENU_SHOT_EVERY=<frames>` with `NFSU2_MENU_SHOT` (a screenshot of our menu every N frames), `NFSU2_TAP=<appdata>@<ms>[+<holdms>],...` (up to 64; `01@100000+85000` holds Throttle), `NFSU2_TEST_START_BEHIND=1` (the game's
 window opens behind, as when another app takes the focus while it loads).
 
 **Speed** (details and measurements: [docs/PERFORMANCE_2026_12_21.md](docs/PERFORMANCE_2026_12_21.md)). Each speed-up

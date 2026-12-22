@@ -8,8 +8,10 @@ using System; using System.Runtime.InteropServices;
 public class SW { [StructLayout(LayoutKind.Sequential)] public struct R { public int l,t,r,b; }
  [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string t);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
- [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f); }
+ [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }
 "@
+[void][SW]::SetProcessDPIAware()   # (else, with display scaling, the client size is scaled and the PNG is a corner)
 $h = [SW]::FindWindow("GameFrame", [NullString]::Value)
 if ($h -eq [IntPtr]::Zero) { "no window"; exit 1 }
 $r = New-Object SW+R; [void][SW]::GetClientRect($h, [ref]$r)

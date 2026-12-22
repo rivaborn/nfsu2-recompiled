@@ -34,5 +34,7 @@ void opt_end(void);
 // the next page's first row takes the controller's cursor (Down on the tab bar: ImGui's own pick across the nested
 // panes was unreliable - some tabs went to a row further down, some nowhere). Cleared by the next opt_begin / call.
 void opt_focus_first(bool on);
+// the next page drawn (next frame) selects its first row: for rows that change under the selection
+void opt_focus_first_next(void);
 // the row just drawn is the selected one (controller / keyboard cursor) and wholly in view
 bool opt_last_focused(void);

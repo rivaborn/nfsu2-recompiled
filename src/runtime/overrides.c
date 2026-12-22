@@ -63,6 +63,9 @@ static const struct { uint32_t va; nfs_override_fn fn; } k_overrides[] = {
 };
 
 nfs_override_fn nfs_override_lookup(uint32_t va) {
+    extern void *nfs_res_override(uint32_t va);   /* the resolution option (resolutions.c) */
+    void *r = nfs_res_override(va);
+    if (r) return (nfs_override_fn)r;
     for (unsigned i = 0; i < sizeof k_overrides / sizeof k_overrides[0]; i++)
         if (k_overrides[i].va == va) return k_overrides[i].fn;
     return 0;

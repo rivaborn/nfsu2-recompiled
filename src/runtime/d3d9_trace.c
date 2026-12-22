@@ -598,6 +598,17 @@ static void make_windowed(uint32_t *pp, uint32_t hwnd_hint) {
     if (nfs_stream_wanted()) { make_stream_window(hwnd, pp); return; }
     RECT r = { 0, 0, (LONG)(pp[0] ? pp[0] : 640), (LONG)(pp[1] ? pp[1] : 480) };
     DWORD style = WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    {   /* a back buffer larger than the screen (4K on a 1080p handheld): the window fits the work area, same
+         * aspect, and Direct3D scales the picture down to it */
+        RECT wa, fr = { 0, 0, 0, 0 };
+        SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0);
+        AdjustWindowRect(&fr, style, FALSE);
+        LONG mw = (wa.right - wa.left) - (fr.right - fr.left), mh = (wa.bottom - wa.top) - (fr.bottom - fr.top);
+        if (mw > 0 && mh > 0 && (r.right > mw || r.bottom > mh)) {
+            double s = (double)mw / r.right < (double)mh / r.bottom ? (double)mw / r.right : (double)mh / r.bottom;
+            r.right = (LONG)(r.right * s), r.bottom = (LONG)(r.bottom * s);
+        }
+    }
     AdjustWindowRect(&r, style, FALSE);
     int w = r.right - r.left, h = r.bottom - r.top;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
@@ -605,7 +616,7 @@ static void make_windowed(uint32_t *pp, uint32_t hwnd_hint) {
     SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
     SetWindowPos(hwnd, HWND_NOTOPMOST, x < 0 ? 0 : x, y < 0 ? 0 : y, w, h,
                  SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
-    NFS_LOG(D3D9, "windowed: %ux%u client, window %dx%d at %d,%d", pp[0], pp[1], w, h, x, y);
+    NFS_LOG(D3D9, "windowed: %ux%u back buffer, window %dx%d at %d,%d", pp[0], pp[1], w, h, x, y);
 }
 
 /* ---- vtable hooks (work for lifted AND native guest code) ----
@@ -632,6 +643,7 @@ static HRESULT __stdcall hk_reset(void *dev, void *pp) {
     nfs_overlay_reset(1);
     HRESULT hr = g_orig_reset(dev, pp);
     if (hr == 0) nfs_overlay_reset(0);
+    if (pp) NFS_LOG(D3D9, "Reset to %ux%u (windowed %u) -> %08X", ((uint32_t *)pp)[0], ((uint32_t *)pp)[1], ((uint32_t *)pp)[8], (unsigned)hr);
     return hr;
 }
 /* Present: the overlay (frame rate, our menu: src/ui/menu.cpp) draws into the frame first */
@@ -639,6 +651,19 @@ typedef HRESULT (__stdcall *present_t)(void *, const RECT *, const RECT *, HWND,
 static present_t g_orig_present;
 static HRESULT __stdcall hk_present(void *dev, const RECT *src, const RECT *dst, HWND w, const void *rgn) {
     extern HRESULT nfs_overlay_present(void *, present_t, const RECT *, const RECT *, HWND, const void *);
+    /* (test: NFSU2_TEST_RESET=<frame>[:<resolution 0-5>]: at that frame, as if a video option had been changed in
+     * the game's options: its "apply the video settings" flag (0x8709D1, read by 0x5D2850, which resets the device),
+     * with the racing resolution index (0x870D1C: 0-5 the game's 640x480 ... 1600x1200, 6 and up the wide sizes, logged as
+     * 'resolutions: N offered' (resolutions.c))) */
+    {   static int at = -1, res = -1; static unsigned frames;
+        if (at < 0) { const char *e = getenv("NFSU2_TEST_RESET"); at = e && *e ? atoi(e) : 0;
+                      const char *c = e ? strchr(e, ':') : NULL; if (c) res = atoi(c + 1); }
+        if (at && ++frames == (unsigned)at) {
+            if (res >= 0 && res < 40) *(volatile uint32_t *)(uintptr_t)0x870D1Cu = (uint32_t)res;
+            *(volatile uint8_t *)(uintptr_t)0x8709D1u = 1;
+            NFS_LOG(D3D9, "(test) frame %u: video settings changed (resolution index %u)", frames, *(volatile uint32_t *)(uintptr_t)0x870D1Cu);
+        }
+    }
     return nfs_overlay_present(dev, g_orig_present, src, dst, w, rgn);
 }
 /* Direct3D 9 puts another function in the device's Present slot after the first frame: the hook goes back in
@@ -646,7 +671,19 @@ static HRESULT __stdcall hk_present(void *dev, const RECT *src, const RECT *dst,
 static void overlay_keep_hooked(uint32_t dev) {
     static int off = -1;
     if (off < 0) { const char *e = getenv("NFSU2_PRESENT_HOOK"); off = e && *e == '0'; }
-    if (off || !dev || !g_orig_present) return;
+    if (!dev) return;
+    /* Reset too (2026-12-22): Direct3D replaced it with its own after the first frames, so the game's Reset after a
+     * video option change (a detail level, the resolution) reached d3d9 unrewritten: fullscreen, from a windowed
+     * device. It failed, the device stayed "needs a reset" and the game crashed on the next frame (sub_005BA610). */
+    uint32_t *rs = &(*(uint32_t **)(uintptr_t)dev)[D_RESET];
+    static int rh = -1;   /* (NFSU2_RESET_REHOOK=0: not hooked again; the crash comes back) */
+    if (rh < 0) { const char *e = getenv("NFSU2_RESET_REHOOK"); rh = !(e && *e == '0'); }
+    if (rh && g_orig_reset && *rs != (uint32_t)(uintptr_t)hk_reset) {
+        static int nr;
+        if (nr++ < 4) NFS_LOG(D3D9, "Reset slot changed to %08X: hooked again", *rs);
+        patch_slot(rs, (void *)hk_reset, (void **)&g_orig_reset);
+    }
+    if (off || !g_orig_present) return;
     uint32_t *slot = &(*(uint32_t **)(uintptr_t)dev)[D_PRESENT];
     if (*slot == (uint32_t)(uintptr_t)hk_present) return;
     static int n;
@@ -665,10 +702,55 @@ static HRESULT __stdcall hk_create(void *d3d, UINT ad, UINT type, HWND focus, DW
     }
     return hr;
 }
+/* The game's resolution choices (2026-12-22). The options offer only those of its six (640x480 ... 1600x1200, 4:3 and
+ * 5:4) that the adapter lists exactly (0x5BE5CE: GetAdapterModeCount / EnumAdapterModes, X8R8G8B8), and lower the
+ * setting to the nearest listed one (0x5BE840). A TV's virtual display lists 800x600 alone of them, so the setting was
+ * stuck there. Windowed, the back buffer is any size Direct3D scales to the window: the missing ones are appended to
+ * the adapter's list. NFSU2_ALL_MODES=0: the adapter's own list. */
+typedef UINT (__stdcall *mode_count_t)(void *, UINT, UINT);
+typedef HRESULT (__stdcall *enum_modes_t)(void *, UINT, UINT, UINT, uint32_t *);
+static mode_count_t g_orig_mode_count;
+static enum_modes_t g_orig_enum_modes;
+static const uint32_t k_game_modes[6][2] = { {640, 480}, {800, 600}, {1024, 768}, {1280, 960}, {1280, 1024}, {1600, 1200} };
+static int all_modes_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NFSU2_ALL_MODES"); on = !(e && *e == '0'); } return on && g_nfs_windowed; }
+/* the game's modes the adapter does not list, for this format: a bit each */
+static unsigned missing_modes(void *d3d, UINT ad, UINT fmt, UINT *real) {
+    unsigned miss = 0x3F; uint32_t m[4];
+    *real = g_orig_mode_count(d3d, ad, fmt);
+    for (UINT i = 0; i < *real && miss; i++)
+        if (g_orig_enum_modes(d3d, ad, fmt, i, m) == 0)
+            for (int k = 0; k < 6; k++) if (m[0] == k_game_modes[k][0] && m[1] == k_game_modes[k][1]) miss &= ~(1u << k);
+    return miss;
+}
+static UINT __stdcall hk_mode_count(void *d3d, UINT ad, UINT fmt) {
+    UINT real; unsigned miss;
+    if (!all_modes_on()) return g_orig_mode_count(d3d, ad, fmt);
+    miss = missing_modes(d3d, ad, fmt, &real);
+    UINT n = real; for (int k = 0; k < 6; k++) n += (miss >> k) & 1;
+    static int logged;
+    if (miss && !logged++) NFS_LOG(D3D9, "display modes: adapter %u lists %u; the game's resolutions it lacks are offered too (mask 0x%02X; windowed: scaled to the window; NFSU2_ALL_MODES=0: off)", ad, real, miss);
+    return n;
+}
+static HRESULT __stdcall hk_enum_modes(void *d3d, UINT ad, UINT fmt, UINT i, uint32_t *mode) {
+    UINT real; unsigned miss;
+    if (!all_modes_on()) return g_orig_enum_modes(d3d, ad, fmt, i, mode);
+    miss = missing_modes(d3d, ad, fmt, &real);
+    if (i < real) return g_orig_enum_modes(d3d, ad, fmt, i, mode);
+    for (int k = 0, j = (int)real; k < 6; k++) if ((miss >> k) & 1) {
+        if ((UINT)j++ != i) continue;
+        if (!mode) return (HRESULT)0x8876086Cu;   /* D3DERR_INVALIDCALL */
+        mode[0] = k_game_modes[k][0]; mode[1] = k_game_modes[k][1]; mode[2] = 60; mode[3] = fmt;
+        return 0;
+    }
+    return (HRESULT)0x8876086Cu;   /* D3DERR_INVALIDCALL */
+}
+
 /* Called by the Direct3DCreate9 shim with the new IDirect3D9. */
 void nfs_d3d9_hook_object(uint32_t d3d9) {
     uint32_t *vt = *(uint32_t **)(uintptr_t)d3d9;
     patch_slot(&vt[16], (void *)hk_create, (void **)&g_orig_create);
+    patch_slot(&vt[6], (void *)hk_mode_count, (void **)&g_orig_mode_count);
+    patch_slot(&vt[7], (void *)hk_enum_modes, (void **)&g_orig_enum_modes);
     for (int i = 0; i < 17; i++) { g_d3d_vt[i] = vt[i]; native32_add_name(vt[i], "IDirect3D9", k_d3d9[i]); }
     NFS_LOG(D3D9, "IDirect3D9 %08X: CreateDevice hooked (windowed=%d)", d3d9, g_nfs_windowed);
 }
