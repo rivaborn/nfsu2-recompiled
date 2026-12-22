@@ -157,6 +157,8 @@ void recomp_hook(uint32_t va) {
     int site = 0;
     while (site < SITE_COUNT && k_sites[site] != va) ++site;
     if (va == 0x005BE845u) { extern void nfs_res_clamp_hook(void); nfs_res_clamp_hook(); return; }   /* (resolutions.c) */
+    if (va == 0x005D2C9Cu) { extern void nfs_fe_frame(void); nfs_fe_frame(); return; }   /* (fe_pad_nav.c) */
+    if (va == 0x005BF8CEu) { extern void nfs_fe_mouse(void); nfs_fe_mouse(); return; }   /* (fe_pad_nav.c) */
     if (!s_enabled && site != FRAME_TIME) return;
     { static int trace = -1; static uint32_t seen[SITE_COUNT]; static int count;
       if (trace < 0) trace = getenv("NFSU2_WS_TRACE") != NULL;   /* first hit of each site */

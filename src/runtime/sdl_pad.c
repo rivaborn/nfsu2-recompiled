@@ -283,6 +283,10 @@ int nfs_pad_menu_state(uint32_t *buttons, int *lx, int *ly, char (*names)[48], i
  * closed it would otherwise reach the game as its own Back). */
 void nfs_pad_hold_until_release(void) { InterlockedExchange(&g_hold, 1); }
 void nfs_pad_set_menu_open(int open) { InterlockedExchange(&g_menu_open, open != 0); }
+/* fe_pad_nav.c: 1 = a screen where D-pad down moves onto the help bar (down is not the game's there); 2 = on the help
+ * bar (the D-pad, A, B and the left stick are the navigation's) */
+static volatile LONG g_fe_mask;
+void nfs_pad_set_fe_mask(int mask) { InterlockedExchange(&g_fe_mask, mask); }
 
 void nfs_pad_start(void) {
     const char *e = getenv("NFSU2_SDL_PAD");
@@ -338,6 +342,8 @@ int nfs_pad_fill(const void *dev, void *state, uint32_t (*vidpid)(const void *de
         l[8] = (int32_t)s.pov;
         for (int i = 0; i < 10; i++)   /* (Back and Start, 6 and 7, are keys: select_start_keys) */
             if (i != 6 && i != 7 && (s.buttons & (1u << i))) b[48 + i] = 0x80;
+        if (g_fe_mask == 2) { l[0] = l[1] = 0; l[8] = -1; b[48] = b[49] = 0; }
+        else if (g_fe_mask == 1 && (s.pov == 13500 || s.pov == 18000 || s.pov == 22500)) l[8] = -1;
     }
     if (carrier) {   /* tests: NFSU2_PAD_INJECT=button@ms[,button@ms...] presses DirectInput button n (0-based) for 300 ms */
         static DWORD t0;

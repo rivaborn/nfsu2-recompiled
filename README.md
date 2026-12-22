@@ -268,6 +268,12 @@ in `launchers/` to a games folder (the exe in `build\`, the installed game's fol
   Z and Z Rotation (the game's default Throttle / Brake binding). **Back / Start** (- / + on a Switch controller)
   are the game's Select and Start, handed to it as its own keyboard actions: Start chooses in its menus and Back
   goes back; in a race either one pauses. What each other button does is the game's Options > Controls > Joypad.
+- **The help bar's buttons with the controller.** The PC front end's Back / Continue / Quit Game bar answers only the
+  mouse. On the carousel menus (main menu, Quick Race, Options: `UI_Main`, `UI_QRModeSelect`, `UI_OptionsMain`) D-pad
+  down moves onto the bar: the game's cursor goes to a button, the D-pad moves between them, A presses it (a click),
+  B or up from the top row goes back (`src/runtime/fe_pad_nav.c`; `NFSU2_FE_NAV=0`: off;
+  `NFSU2_FE_NAV_SCREENS=<pkg.fng,...>`: other screens). The game compares the mouse with x widened by the widescreen
+  fix (centre 426.7 at 16:9, not 320), so the cursor is placed from the game's own constants.
 - **Our menu** (`src/ui/menu.cpp`, Dear ImGui on the game's own Direct3D 9 device, the look of nxrecomp's): the
   Xbox / PS / Home button, Back + Start together, or F1 opens it; B / Esc closes it. The game waits underneath (its
   frame frozen, its sound muted). Tabs: Controls, Video, Advanced, Quit. The settings are in `build\settings.ini`;

@@ -35,3 +35,5 @@
 0x005C8025  FixFOV constant 3 (fdivr 1.0)
 0x005D2C12  particle frame time pushed as 1/60 (FPSLimit; push 0x3C888889)
 0x005BE845  resolution clamp copied into sub_005BE9F0 / sub_005CEC90 by their tail jumps to the overridden 0x5BE690 (resolutions.c)
+0x005D2C9C  front end, once a frame after the mouse update (fe_pad_nav.c: the controller on the help bar's mouse-only buttons)
+0x005BF8CE  the game's mouse update, after the cursor position and before the buttons (fe_pad_nav.c: the help bar's cursor and click)
